@@ -109,7 +109,7 @@ include_negative_amounts <- FALSE
 role_overrides <- character()
 night_amounts <- NULL                  # e.g. c(200, 500), or NULL for all amounts
 include_0600 <- TRUE                   # exact 06:00 belongs once to the last bin
-min_per_minute <- 2L                  # calendar minute, not rolling 60 seconds
+min_per_minute <- 3L                  # calendar minute, not rolling 60 seconds
 coverage_start <- NULL                # e.g. "2024-09-30 00:00:00"; only if verified
 coverage_end <- NULL                  # e.g. "2026-08-19 23:59:59"; only if verified
 coverage_intervals <- NULL            # optional data.frame(start=..., end=...) for gaps
@@ -1676,9 +1676,10 @@ show_step(p19c, night_table |> select(direction, weekday, hour_bin, records, cov
 # This block creates no charts and exports no files.
 require_prepared()
 # This is a CALENDAR-minute screen, not a rolling 60-second count.
-# Uses the SAME eligible principal population as the other flow analyses.
+# Only valid Bangladesh mobile identifiers are included; System and other
+# recorded labels/non-mobile IDs are excluded from every mobile burst output.
 # Repeated principal IDs are in the review ledger; nothing is deduplicated here.
-eligible_timed <- flows |> filter(time_known) |>
+eligible_timed <- flows |> filter(time_known, is_mobile(counterparty_key)) |>
   mutate(minute_key = format(date_time, "%Y-%m-%d %H:%M", tz = case_tz))
 minute_counts <- eligible_timed |> count(minute_key, name = "transactions")
 events <- eligible_timed |> group_by(minute_key) |>
@@ -1711,12 +1712,14 @@ points <- events |> group_by(window_no) |>
     mix = if (all(direction == "Incoming")) "Incoming only" else if (all(direction == "Outgoing")) "Outgoing only" else "Both",
     .groups = "drop")
 busy_summary <- data.frame(
-  metric = c("Eligible principal events with known time", "Minimum events per calendar minute",
-    "Busy calendar minutes", "Unique source events in busy minutes", "Percent of eligible timed events in busy minutes",
-    "Peak calendar-minute count", "Rows with ambiguous principal ID (excluded for review)"),
+  metric = c("Eligible mobile principal events with known time", "Minimum mobile events per calendar minute",
+    "Busy calendar minutes", "Unique mobile source events in busy minutes", "Percent of mobile timed events in busy minutes",
+    "Peak calendar-minute count", "Rows with ambiguous principal ID (excluded for review)",
+    "Non-mobile/System events excluded"),
   value = c(nrow(eligible_timed), min_per_minute, nrow(windows), nrow(events),
     if (nrow(eligible_timed)) 100 * nrow(events) / nrow(eligible_timed) else NA_real_,
-    max(c(0L, minute_counts$transactions)), sum(ledger$principal_id_conflict)))
+    max(c(0L, minute_counts$transactions)), sum(ledger$principal_id_conflict),
+    sum(flows$time_known & !is_mobile(flows$counterparty_key), na.rm = TRUE)))
 
 busy19d <- list(
   data = list(eligible_timed = eligible_timed, minute_counts = minute_counts,
@@ -1740,8 +1743,9 @@ restore_busy19d <- function() {
   list2env(busy19d$data, envir = .GlobalEnv)
   invisible(NULL)
 }
-message("19D.1 ready: ", nrow(windows), " busy minutes; ", nrow(events),
-        " events. Run ONE complete chart block: 19D.2, 19D.3 or 19D.4.")
+message("19D.1 ready: ", nrow(windows), " busy mobile minutes; ", nrow(events),
+        " mobile events. Non-mobile/System events excluded.",
+        " Run ONE complete chart block: 19D.2, 19D.3 or 19D.4.")
 
 
 
@@ -1758,7 +1762,7 @@ if (nrow(events)) {
     scale_size_area(max_size = 7) + scale_y_continuous(limits = c(0, 24), breaks = seq(0, 24, by = 3),
       labels = sprintf("%02d:00", seq(0, 24, by = 3))) +
     labs(title = title_for("when did busy calendar minutes occur?"),
-      subtitle = paste("One dot = one calendar minute with at least", min_per_minute, "eligible events"),
+      subtitle = paste("One dot = one calendar minute with at least", min_per_minute, "eligible mobile events"),
       x = "Date", y = "Time of day (Asia/Dhaka)", colour = NULL, size = "Events"), "19D_busy_minutes_timeline")
 } else {
   chart1 <- empty_plot("busy calendar minutes", "No minutes meet the current setting.")
@@ -1776,14 +1780,24 @@ busy19d$chart_files[["19D_busy_minutes_timeline"]] <-
 
 
 restore_busy19d()
-  top_numbers <- numbers |> filter(counterparty_kind != "Unresolved") |>
+  top_numbers <- numbers |> filter(counterparty_kind == "Mobile number") |>
     arrange(desc(transactions), counterparty_code) |> head(top_n)
+  bar_totals <- events |> filter(counterparty_code %in% top_numbers$counterparty_code) |>
+    count(counterparty_code, name = "total")
   bars <- events |> filter(counterparty_code %in% top_numbers$counterparty_code) |>
-    count(counterparty_code, direction, name = "records")
+    count(counterparty_code, direction, name = "records") |>
+    mutate(counterparty_code = factor(
+      counterparty_code,
+      levels = bar_totals$counterparty_code[order(bar_totals$total)]))
+  bar_totals <- bar_totals |>
+    mutate(counterparty_code = factor(counterparty_code, levels = levels(bars$counterparty_code)))
   if (nrow(bars)) {
-    chart2 <- safe_plot(ggplot(bars, aes(reorder(counterparty_code, records, sum), records, fill = direction)) +
-    geom_col() + geom_text(aes(label = records), position = position_stack(vjust = 0.5), colour = "white", size = 3.5) +
-    coord_flip() + scale_fill_manual(values = flow_colours) +
+    chart2 <- safe_plot(ggplot(bars, aes(counterparty_code, records, fill = direction)) +
+    geom_col() +
+    geom_text(data = bar_totals, aes(x = counterparty_code, y = total, label = total),
+      inherit.aes = FALSE, hjust = -0.15, colour = navy, size = 3.5) +
+    coord_flip() + scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+    scale_fill_manual(values = flow_colours) +
     labs(title = title_for("counterparties seen most often in busy minutes"),
       x = "Recorded counterparty identifier", y = "Eligible events in busy minutes", fill = NULL), "19D_busy_minute_numbers")
   } else {
@@ -1810,33 +1824,68 @@ chart3_height <- 7
 if (nrow(events)) {
   busiest <- windows$window_no[which.max(windows$transactions)]
   busiest_total <- windows$transactions[match(busiest, windows$window_no)]
-  one <- events |> filter(window_no == busiest) |> head(25) |>
-    mutate(row = rev(row_number()), from_x = if_else(direction == "Incoming", 0.02, 0.98),
-      to_x = if_else(direction == "Incoming", 0.98, 0.02),
-      text = paste0(time, "   BDT ", format(amount, big.mark = ",", trim = TRUE)))
-  chart3_height <- max(4.5, 0.45 * nrow(one) + 2)
-  chart3 <- safe_plot(ggplot(one) +
-    geom_segment(aes(x = from_x, xend = to_x, y = row, yend = row, colour = direction), linewidth = 0.9,
-      arrow = grid::arrow(length = grid::unit(0.12, "inches"), type = "closed")) +
-    geom_text(aes(0.5, row, label = text), vjust = -0.6, size = 3.5) +
-    geom_text(aes(-0.02, row, label = counterparty_code), hjust = 1, size = 3.8) +
-    annotate("text", x = 1.02, y = (nrow(one) + 1) / 2, label = case_alias, hjust = 0, fontface = "bold", colour = navy) +
-    scale_colour_manual(values = flow_colours) + scale_x_continuous(limits = c(-0.35, 1.35)) +
-    scale_y_continuous(limits = c(0.5, nrow(one) + 0.8)) + theme_void() +
-    theme(legend.position = "bottom", plot.title = element_text(face = "bold"),
-      plot.margin = margin(8, 20, 8, 20)) +
-    labs(title = title_for("recorded events in the busiest calendar minute"),
-      subtitle = paste0(one$day[1], ", ", substr(one$time[1], 1, 5), " | Showing ", nrow(one), " of ", busiest_total, " events"),
-      colour = NULL, caption = "Arrow towards wallet = incoming. Equal-time source-row order is display order, not verified posting order."),
-    "19D_busiest_minute_flow")
+  busiest_events <- events |> filter(window_no == busiest)
+  event_chunks <- split(busiest_events,
+    ceiling(seq_len(nrow(busiest_events)) / 10L))
+  chart3_height <- 7
+  chunk_plots <- lapply(seq_along(event_chunks), function(chunk_number) {
+    one <- event_chunks[[chunk_number]] |>
+      mutate(row = rev(row_number()),
+        from_x = if_else(direction == "Incoming", 0.02, 0.98),
+        to_x = if_else(direction == "Incoming", 0.98, 0.02),
+        text = paste0(time, "   BDT ", format(amount, big.mark = ",", trim = TRUE)))
+    ggplot(one) +
+      geom_segment(aes(x = from_x, xend = to_x, y = row, yend = row, colour = direction),
+        linewidth = 0.9,
+        arrow = grid::arrow(length = grid::unit(0.12, "inches"), type = "closed")) +
+      geom_text(aes(0.5, row, label = text), vjust = -0.6, size = 3.5) +
+      geom_text(aes(-0.02, row, label = counterparty_code), hjust = 1, size = 3.8) +
+      annotate("text", x = 1.02, y = (nrow(one) + 1) / 2,
+        label = case_alias, hjust = 0, fontface = "bold", colour = navy) +
+      scale_colour_manual(values = flow_colours) +
+      scale_x_continuous(limits = c(-0.35, 1.35)) +
+      scale_y_continuous(limits = c(0.5, nrow(one) + 0.8)) +
+      theme_void() +
+      theme(legend.position = "bottom", plot.title = element_text(face = "bold"),
+        plot.margin = margin(8, 20, 8, 20)) +
+      labs(title = title_for("recorded events in the busiest calendar minute"),
+        subtitle = paste0(one$day[1], ", ", substr(one$time[1], 1, 5),
+          " | Page ", chunk_number, " of ", length(event_chunks),
+          " | ", busiest_total, " eligible mobile events"),
+        colour = NULL,
+        caption = "Arrow towards wallet = incoming.")
+  })
+  chart3 <- safe_plot(chunk_plots[[1L]], "19D_busiest_minute_flow")
 } else {
   chart3 <- empty_plot("busiest-minute events", "No qualifying busy minute.")
 }
 show_step(chart3,
   detail |> filter(window_no == if (nrow(windows))
-    windows$window_no[which.max(windows$transactions)] else NA_integer_) |> head(25),
+    windows$window_no[which.max(windows$transactions)] else NA_integer_),
   "19D_busiest_minute_flow", height = chart3_height)
 busy19d$chart3_height <- chart3_height
+if (nrow(events) && exists("chunk_plots")) {
+  for (chunk_number in seq_along(chunk_plots)) {
+    page_file <- file.path(output_dir,
+      sprintf("19D_busiest_minute_flow_%02d.png", chunk_number))
+    tryCatch(
+      grDevices::png(page_file, width = 12, height = 7, units = "in",
+        res = 200, bg = "white"),
+      error = function(e) NULL)
+    tryCatch({
+      print(chunk_plots[[chunk_number]])
+      grDevices::dev.off()
+    }, error = function(e) {
+      active_devices <- grDevices::dev.list()
+      if (length(active_devices)) grDevices::dev.off()
+      record_plot_error(
+        sprintf("19D_busiest_minute_flow_%02d", chunk_number),
+        "PNG", e)
+    })
+  }
+  message("Saved ", length(chunk_plots),
+    " busiest-minute image page(s), 10 events per page.")
+}
 picture <- file.path(output_dir, "19D_busiest_minute_flow.png")
 busy19d$chart_files[["19D_busiest_minute_flow"]] <-
   if (isTRUE(save_outputs) && file.exists(picture)) picture else NULL
@@ -1882,7 +1931,7 @@ if (!is.null(excel_file)) {
     message("Excel data saved: ", excel_file)
     TRUE
   }, error = function(e) {
-    message("Busy-minute Excel export failed; CSV tables remain available: ", conditionMessage(e))
+    message("Busy-minute Excel export failed: ", conditionMessage(e))
     NULL
   })
 }
