@@ -1,31 +1,35 @@
-# BIBM / bKash STATEMENT ANALYSIS - COMPLETE CORRECTED SCRIPT
-# Revision: 2026-12-21. This .txt file contains executable R code.
-# In RStudio, open this file and run sections 00-04 first. Then run any complete
-# section 05-19D; section 17 also needs section 08. Section 20 exports a PDF.
-# To run the entire file: source(file.choose(), encoding = "UTF-8")
-# Select THIS script first; the next picker requests the original workbook.
+# NAGAD STATEMENT ANALYSIS
+# Revision: 2026-12-26
 #
-# Supported input: the two observed nine-column bKash layouts (Fee OR Commission).
-# Nagad's 12-column statement and arbitrary bank/CSV formats need another importer.
+# Purpose
+# - Import and validate a supplied account statement.
+# - Separate classified incoming and outgoing principal transactions.
+# - Produce tables and charts describing transaction patterns and data quality.
+# - Preserve source workbooks unchanged and export reviewable results.
 #
-# Shared analysis population: positive principal candidates with valid date/ID;
-# auxiliary/refund/reversal, non-positive, invalid and ambiguous principal-ID rows
-# are retained in the raw ledger/review exports and excluded from principal graphs.
-# Column H fees/commissions attached to a principal event remain separate attributes.
-# All ambiguous repeated principal IDs are quarantined for review, never silently
-# resolved by deleting an opposite direction. Shared principal+commission IDs alone
-# are not principal conflicts. Reversal linking uses matching IDs only.
+# Quick start
+# 1. Open this file in RStudio.
+# 2. Run sections 00-04 to install packages, choose a workbook, and prepare the data.
+# 3. Run sections 05-19D individually, or run section 20 to export the PDF report.
+# 4. Section 17 requires section 08.
+# 5. To run all executable sections: source(file.choose(), encoding = "UTF-8").
 #
-# Tables are saved before plot rendering; graph failures are logged and do not
-# discard data exports. XLSX identifiers are text; CSV values contain no formulas.
-# Night averages use full coverage windows, including zero-event covered nights.
-# Default coverage uses known first/last ledger timestamps and assumes continuity;
-# verified complete bounds or explicit intervals can be entered in section 01.
+# Analysis population
+# - Positive principal candidates with valid dates and IDs are included in charts.
+# - Auxiliary, refund, reversal, non-positive, invalid, and ambiguous rows remain
+#   in the raw ledger and review exports, not in the principal graphs.
+# - Ambiguous repeated IDs are quarantined rather than silently deleted or resolved.
+# - Reversal matching uses the source transaction identifiers only.
 #
-# Source workbooks are read only. Results describe observed account activity;
-# they do not establish betting, automation, ownership, income or guilt.
+# Outputs and limitations
+# - Tables are saved before plot rendering; plot errors are logged separately.
+# - XLSX identifiers are text and CSV values contain no spreadsheet formulas.
+# - Coverage assumes continuity between known first and last source timestamps.
+# - Verified coverage bounds or explicit intervals can be supplied in section 01.
+# - Results describe the supplied statement only and do not establish ownership,
+#   intent, income, betting activity, automation, or guilt.
 
-  # 00. Install and load packages ----------------------------------------------
+# 00. Install and load packages ----
 
 
 
@@ -54,9 +58,8 @@ if (packageVersion("dplyr") < "1.0.0") {
 }
 
 
-#------------------------------------------------------------------------------------------------------------------------------------------
 
-# 01. Choose a workbook and classroom settings ------------------------------
+# 01. Choose a workbook and classroom settings ----
 # Choose the new file in RStudio; the package installation is reusable.
 
 
@@ -146,7 +149,7 @@ if (save_outputs && choose_output_folder && interactive()) {
   }
 }
 
-output_dir <- tempfile(paste0("BIBM_outputs_", format(Sys.time(), "%Y%m%d_%H%M%S", tz = case_tz), "_"), tmpdir = output_parent)
+output_dir <- tempfile(paste0("Nagad_outputs_", format(Sys.time(), "%Y%m%d_%H%M%S", tz = case_tz), "_"), tmpdir = output_parent)
 if (save_outputs) {
   dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
   if (!dir.exists(output_dir)) stop("Cannot create output folder: ", output_dir)
@@ -171,10 +174,6 @@ record_plot_error <- function(step, stage, error) {
     data.frame(step = step, stage = stage, message = msg, stringsAsFactors = FALSE))
   message("Plot unavailable [", step, "/", stage, "]: ", msg,
           ". Data tables are retained.")
-  if (isTRUE(save_outputs) && dir.exists(output_dir)) {
-    tryCatch(write.csv(plot_errors, file.path(output_dir, "Plot_Error_Log.csv"),
-      row.names = FALSE, fileEncoding = "UTF-8"), error = function(e) NULL)
-  }
   invisible(NULL)
 }
 
@@ -229,17 +228,28 @@ add_text_sheet <- function(wb, name, data) {
 write_table_outputs <- function(table, file_stem, excel = export_excel) {
   if (!isTRUE(save_outputs)) return(invisible(NULL))
   d <- export_frame(table)
-  # Raw identifiers stay character strings; no ="number" formulas are inserted.
-  write.csv(d, file.path(output_dir, paste0(file_stem, ".csv")),
-    row.names = FALSE, na = "", fileEncoding = "UTF-8")
+  # Excel is the default table format. Raw identifiers stay character strings.
   if (isTRUE(excel) && nrow(d) <= 1048575L) {
     tryCatch({
       wb <- openxlsx::createWorkbook()
       add_text_sheet(wb, "Data", d)
       openxlsx::saveWorkbook(wb, file.path(output_dir, paste0(file_stem, ".xlsx")), overwrite = TRUE)
     }, error = function(e) message("Excel export failed for ", file_stem,
-      "; CSV is available. ", conditionMessage(e)))
+      ". ", conditionMessage(e)))
   }
+  invisible(NULL)
+}
+
+write_named_excel_tables <- function(file_stem, sheets) {
+  if (!isTRUE(save_outputs) || !isTRUE(export_excel)) return(invisible(NULL))
+  tryCatch({
+    wb <- openxlsx::createWorkbook()
+    for (sheet_name in names(sheets)) {
+      add_text_sheet(wb, sheet_name, export_frame(sheets[[sheet_name]]))
+    }
+    openxlsx::saveWorkbook(wb, file.path(output_dir, paste0(file_stem, ".xlsx")), overwrite = TRUE)
+  }, error = function(e) message("Excel export failed for ", file_stem,
+    ". ", conditionMessage(e)))
   invisible(NULL)
 }
 
@@ -270,7 +280,7 @@ save_plot_png <- function(plot, file_stem, width = 12, height = 7, dpi = 200) {
   invisible(if (ok) path else NULL)
 }
 
-show_step <- function(plot, table, file_stem, width = 12, height = 7) {
+show_step <- function(plot, table, file_stem, width = 12, height = 7, excel_sheets = NULL) {
   tables[[file_stem]] <<- table
   plots[[file_stem]] <<- plot
   # A failed rerun must not leave an older chart beside newly calculated data.
@@ -279,7 +289,11 @@ show_step <- function(plot, table, file_stem, width = 12, height = 7) {
     if (file.exists(previous_png)) unlink(previous_png)
   }
   # Persist data before any potentially failing plot operation.
-  write_table_outputs(table, file_stem)
+  if (is.null(excel_sheets)) {
+    write_table_outputs(table, file_stem)
+  } else {
+    write_named_excel_tables(file_stem, excel_sheets)
+  }
   print(tibble::as_tibble(table), n = 20, width = Inf)
   if (!is.null(plot)) {
     tryCatch(render_plot(plot), error = function(e) record_plot_error(file_stem, "preview", e))
@@ -532,9 +546,7 @@ message("Preparation helpers ready. No statement analysis in this section.")
 
 
 
-#-----------------------------------------------
 # Helpers for the two supported header layouts.
-#-----------------------------------------------
 
 
 
@@ -642,9 +654,7 @@ require_prepared <- function() {
 
 
 
-#-----------------------------------------------------------------------------------------------
-# 02. Detect the worksheet/header and prepare the fields --------------------
-#-----------------------------------------------------------------------------------------------
+# 02. Detect the worksheet/header and prepare the fields ----
 
 
 
@@ -755,9 +765,7 @@ message("Nagad header detected at Excel row ", header_row, ". Run sections 03 an
 
 
 
-#---------------------------------------------------------------------------------
-# 03. Graph the data-quality checks ------------------------------------------
-#---------------------------------------------------------------------------------
+# 03. Graph the data-quality checks ----
 
 
 
@@ -796,7 +804,7 @@ p03 <- safe_plot(ggplot(quality, aes(x = reorder(check, records), y = records)) 
     x = NULL, y = "Source records"), "03_data_quality")
 show_step(p03, quality, "03_data_quality")
 
-# 04. Identify the subject wallet and classify directions --------------------
+# 04. Identify the subject wallet and classify directions ----
 # Do NOT infer debit/credit only from the transaction-type label.
 # Prefer a locally entered wallet, then one account number in the heading.
 # Without either, require one phone-style endpoint in at least 95% of records.
@@ -879,9 +887,7 @@ show_step(p04, direction_check, "04_direction_check")
 
 
 
-#----------------------------------------------------------------------------------
-# 05. Compare incoming and outgoing principal --------------------------------
-#----------------------------------------------------------------------------------
+# 05. Compare incoming and outgoing principal ----
 
 
 
@@ -909,9 +915,7 @@ show_step(p05, overview, "05_principal_by_direction")
 
 
 
-#----------------------------------------------------------------------------------
-# 06. Compare transaction types ----------------------------------------------
-#----------------------------------------------------------------------------------
+# 06. Compare transaction types ----
 
 
 
@@ -935,9 +939,7 @@ show_step(p06, type_mix, "06_transaction_types")
 
 
 
-#----------------------------------------------------------------------------------
-# 07. Plot monthly incoming and outgoing principal ---------------------------
-#----------------------------------------------------------------------------------
+# 07. Plot monthly incoming and outgoing principal ----
 
 
 
@@ -976,9 +978,7 @@ show_step(p07, monthly, "07_monthly_flows")
 
 
 
-#----------------------------------------------------------------------------------
-# 08. Plot daily incoming and outgoing principal -----------------------------
-#----------------------------------------------------------------------------------
+# 08. Plot daily incoming and outgoing principal ----
 
 
 
@@ -1011,9 +1011,7 @@ show_step(p08, daily, "08_daily_flows")
 
 
 
-#----------------------------------------------------------------------------------
-# 09. Examine the distribution of payment sizes ------------------------------
-#----------------------------------------------------------------------------------
+# 09. Examine the distribution of payment sizes ----
 
 
 
@@ -1050,9 +1048,7 @@ show_step(p09, size_summary, "09_amount_distribution")
 
 
 
-#----------------------------------------------------------------------------------
-# 10. Identify the largest incoming counterparties ---------------------------
-#----------------------------------------------------------------------------------
+# 10. Identify the largest incoming counterparties ----
 
 
 
@@ -1085,9 +1081,7 @@ show_step(p10, top_incoming, "10_top_incoming_counterparties")
 
 
 
-#----------------------------------------------------------------------------------
-# 11. Identify the largest outgoing counterparties ---------------------------
-#----------------------------------------------------------------------------------
+# 11. Identify the largest outgoing counterparties ----
 
 
 
@@ -1118,9 +1112,7 @@ show_step(p11, top_outgoing, "11_top_outgoing_counterparties")
 
 
 
-#----------------------------------------------------------------------------------
-# 12. Screen for repeated small incoming payments ----------------------------
-#----------------------------------------------------------------------------------
+# 12. Screen for repeated small incoming payments ----
 
 
 
@@ -1157,9 +1149,7 @@ show_step(p12, small_repeat, "12_small_repeated_receipts")
 
 
 
-#----------------------------------------------------------------------------------
-# 13. Make a weekday-by-hour activity heatmap --------------------------------
-#----------------------------------------------------------------------------------
+# 13. Make a weekday-by-hour activity heatmap ----
 
 
 
@@ -1195,9 +1185,7 @@ show_step(p13, hourly, "13_weekday_hour_heatmap")
 
 
 
-#----------------------------------------------------------------------------------
-# 14. Plot the balances recorded in the source --------------------------------
-#----------------------------------------------------------------------------------
+# 14. Plot the balances recorded in the source ----
 
 
 
@@ -1224,9 +1212,7 @@ show_step(p14, balance_points, "14_recorded_balances")
 
 
 
-#----------------------------------------------------------------------------------
-# 15. Compare round and other positive payment amounts -----------------------
-#----------------------------------------------------------------------------------
+# 15. Compare round and other positive payment amounts ----
 
 
 
@@ -1242,6 +1228,22 @@ round_amounts <- tx |> filter(amount > 0) |>
     "Exact multiple", "Other amount")) |>
   group_by(amount_group) |>
   summarise(records = n(), principal_bdt = sum(amount), .groups = "drop")
+other_amount_details <- tx |>
+  filter(amount > 0) |>
+  mutate(is_round = abs(amount / round_unit_bdt -
+    round(amount / round_unit_bdt)) < 1e-7) |>
+  filter(!is_round) |>
+  group_by(amount) |>
+  summarise(records = n(), principal_bdt = sum(amount), .groups = "drop") |>
+  arrange(desc(records), desc(amount))
+exact_multiple_details <- tx |>
+  filter(amount > 0) |>
+  mutate(is_round = abs(amount / round_unit_bdt -
+    round(amount / round_unit_bdt)) < 1e-7) |>
+  filter(is_round) |>
+  group_by(amount) |>
+  summarise(records = n(), principal_bdt = sum(amount), .groups = "drop") |>
+  arrange(desc(records), desc(amount))
 if (nrow(round_amounts) > 0) {
   p15 <- safe_plot({
 ggplot(round_amounts, aes(amount_group, records)) +
@@ -1252,13 +1254,60 @@ ggplot(round_amounts, aes(amount_group, records)) +
          caption = "The selected unit is a classroom setting. Round prices/payments may be ordinary.")
 }, "section_15")
 } else p15 <- empty_plot("round amounts", "No positive amounts to compare.")
-show_step(p15, round_amounts, "15_round_amounts")
+tables[["15_round_amounts"]] <- round_amounts
+plots[["15_round_amounts"]] <- p15
+print(tibble::as_tibble(round_amounts), n = 20, width = Inf)
+if (!is.null(p15)) {
+  tryCatch(render_plot(p15), error = function(e)
+    record_plot_error("15_round_amounts", "preview", e))
+  save_plot_png(p15, "15_round_amounts")
+}
+if (isTRUE(save_outputs) && isTRUE(export_excel)) {
+  tryCatch({
+    wb <- openxlsx::createWorkbook()
+    section15_sheets <- list(
+      "Summary" = round_amounts,
+      "Exact Multiples" = exact_multiple_details,
+      "Other Amounts" = other_amount_details)
+    for (sheet_name in names(section15_sheets)) {
+      sheet_data <- export_frame(section15_sheets[[sheet_name]])
+      add_text_sheet(wb, sheet_name, sheet_data)
+      if (ncol(sheet_data)) {
+        openxlsx::addStyle(
+          wb, sheet_name,
+          openxlsx::createStyle(
+            halign = "center", valign = "center", wrapText = FALSE),
+          rows = seq_len(nrow(sheet_data) + 1L),
+          cols = seq_len(ncol(sheet_data)),
+          gridExpand = TRUE, stack = TRUE)
+        numeric_columns <- intersect(
+          c("amount", "principal_bdt", "records"),
+          names(sheet_data))
+        for (column_name in numeric_columns) {
+          column_number <- match(column_name, names(sheet_data))
+          number_format <- if (column_name == "records") "#,##0" else "#,##0.00"
+          openxlsx::addStyle(
+            wb, sheet_name,
+            openxlsx::createStyle(
+              halign = "center", valign = "center", wrapText = FALSE,
+              numFmt = number_format),
+            rows = seq_len(nrow(sheet_data) + 1L),
+            cols = column_number,
+            gridExpand = TRUE, stack = TRUE)
+        }
+      }
+    }
+    openxlsx::saveWorkbook(
+      wb,
+      file.path(output_dir, "15_round_amounts.xlsx"),
+      overwrite = TRUE)
+  }, error = function(e) message(
+    "Excel export failed for 15_round_amounts. ", conditionMessage(e)))
+}
 
 
 
-#----------------------------------------------------------------------------------
-# 16. Locate large-value records ---------------------------------------------
-#----------------------------------------------------------------------------------
+# 16. Locate large-value records ----
 
 
 
@@ -1290,9 +1339,7 @@ show_step(p16, large_records, "16_large_value_records")
 
 
 
-#----------------------------------------------------------------------------------
-# 17. Compare same-day incoming and outgoing totals --------------------------
-#----------------------------------------------------------------------------------
+# 17. Compare same-day incoming and outgoing totals ----
 
 
 
@@ -1344,9 +1391,7 @@ show_step(p17, similar_days, "17_similar_daily_flows")
 
 
 
-#----------------------------------------------------------------------------------
-# 18. Find receipts followed quickly by an outgoing payment ------------------
-#----------------------------------------------------------------------------------
+# 18. Find receipts followed quickly by an outgoing payment ----
 
 
 
@@ -1383,9 +1428,7 @@ show_step(p18, rapid_pairs, "18_rapid_next_outgoing_records")
 
 
 
-#----------------------------------------------------------------------------------
-# 19. Draw a simple incoming-subject-outgoing network -------------------------
-#----------------------------------------------------------------------------------
+# 19. Draw a simple incoming-subject-outgoing network ----
 
 
 
@@ -1443,9 +1486,7 @@ show_step(p19, network_edges |>
 
 
 
-#------------------------------------------------------------------------------------------------
 # 19A. Monthly amounts by channel for the two most frequent denominations ----
-#------------------------------------------------------------------------------------------------
 
 
 
@@ -1514,9 +1555,7 @@ show_step(p19a, channel_monthly |> select(-any_of("label_vjust")), "19A_apps_uss
 
 
 
-#------------------------------------------------------------------------------------------------
-# 19B. Date and time of the two most frequent incoming denominations ---------
-#------------------------------------------------------------------------------------------------
+# 19B. Date and time of the two most frequent incoming denominations ----
 
 
 
@@ -1556,9 +1595,7 @@ show_step(p19b, entries, "19B_top_two_date_time", width = 16, height = 9)
 
 
 
-#------------------------------------------------------------------------------------------------
-# 19C. Which night and hour are busiest? (00:00-06:00) -----------------------
-#------------------------------------------------------------------------------------------------
+# 19C. Which night and hour are busiest? (00:00-06:00) ----
 
 
 
@@ -1627,18 +1664,14 @@ show_step(p19c, night_table |> select(direction, weekday, hour_bin, records, cov
 
 
 
-#------------------------------------------------------------------------------------------------
-# 19D. Minutes with two or more transactions: Excel report and charts --------
-#------------------------------------------------------------------------------------------------
+# 19D. Minutes with two or more transactions: Excel report and charts ----
 
 
-#---------------------------------------------------------------------------------------------
-# 19D.1 Prepare busy-minute data ONLY ---------------------------------------
-#---------------------------------------------------------------------------------------------
+# 19D.1 Prepare busy-minute data only ----
 
 
 
-# Run sections 00-04 first (bKash or the adapted Nagad script).
+# Run sections 00-04 first before running this analysis section.
 # Run this block once before any chart. Rerun after changing data/min_per_minute.
 # This block creates no charts and exports no files.
 require_prepared()
@@ -1713,9 +1746,7 @@ message("19D.1 ready: ", nrow(windows), " busy minutes; ", nrow(events),
 
 
 
-#---------------------------------------------------------------------------------------------
-# 19D.2 Chart 1 ONLY: busy-minute timeline ----------------------------------
-#---------------------------------------------------------------------------------------------
+# 19D.2 Chart 1 only: busy-minute timeline ----
 
 
 
@@ -1738,9 +1769,7 @@ busy19d$chart_files[["19D_busy_minutes_timeline"]] <-
   if (isTRUE(save_outputs) && file.exists(picture)) picture else NULL
 
 
-#---------------------------------------------------------------------------------------------
-# 19D.3 Chart 2 ONLY: most frequent counterparties --------------------------
-#---------------------------------------------------------------------------------------------
+# 19D.3 Chart 2 only: most frequent counterparties ----
 
 
 
@@ -1769,9 +1798,7 @@ busy19d$chart_files[["19D_busy_minute_numbers"]] <-
 
 
 
-#---------------------------------------------------------------------------------------------
-# 19D.4 Chart 3 ONLY: events in the busiest minute --------------------------
-#---------------------------------------------------------------------------------------------
+# 19D.4 Chart 3 only: events in the busiest minute ----
 
 
 
@@ -1818,9 +1845,7 @@ busy19d$chart_files[["19D_busiest_minute_flow"]] <-
 
 
 
-#---------------------------------------------------------------------------------------------
-# 19D.5 OPTIONAL: combined Excel report, without drawing any charts ---------
-#---------------------------------------------------------------------------------------------
+# 19D.5 Optional: combined Excel report, without drawing charts ----
 
 
 
@@ -1893,9 +1918,7 @@ if (!is.null(busy_workbook) && length(busy19d$chart_files)) {
 
 
 
-#------------------------------------------------------------------------------------------------
-# 20. Optional: combine the graphs already demonstrated into a PDF -----------
-#------------------------------------------------------------------------------------------------
+# 20. Optional: combine the graphs already demonstrated into a PDF ----
 
 
 
@@ -1903,7 +1926,7 @@ if (!is.null(busy_workbook) && length(busy19d$chart_files)) {
 # Set save_combined_pdf in section 01; save_outputs=FALSE prevents ALL exports.
 if (save_outputs && save_combined_pdf && length(plots)) {
   local({
-    grDevices::pdf(file.path(output_dir, "BIBM_class_graphs.pdf"), width = 12, height = 7, onefile = TRUE)
+    grDevices::pdf(file.path(output_dir, "Nagad_class_graphs.pdf"), width = 12, height = 7, onefile = TRUE)
     device <- grDevices::dev.cur()
     on.exit({
       active <- grDevices::dev.list()
@@ -1928,7 +1951,7 @@ message("Analysis sections completed. Review data-quality, excluded-record and c
 # https://ggplot2.tidyverse.org/reference/ggsave.html
 # CSV preserves raw identifier strings; choose Text when importing it into Excel.
 # The accompanying XLSX tables store identifiers as text without formulas.
-# This script reads two supported bKash layouts, not arbitrary bank/Nagad formats.
+# This script reads the supported statement layouts; verify the importer before using a new format.
 # Raw ledger and excluded records are retained for review; eligible totals may
 # differ from gross source-row totals because auxiliary/ambiguous rows are excluded.
 # Endpoint links, speed, night activity and amounts are descriptive indicators.
