@@ -1967,6 +1967,308 @@ if (!is.null(busy_workbook) && length(busy19d$chart_files)) {
 
 
 
+# 19E. Outgoing burst minutes: minimum two mobile outgoing transactions ----
+
+
+
+
+require_prepared()
+outgoing_min_per_minute <- 2L
+
+# A burst minute contains at least two eligible outgoing mobile transactions
+# in the same calendar minute. It does not use a rolling 60-second window.
+outgoing_timed <- flows |>
+  filter(time_known, direction == "Outgoing", is_mobile(counterparty_key)) |>
+  mutate(minute_key = format(date_time, "%Y-%m-%d %H:%M", tz = case_tz))
+
+outgoing_minute_counts <- outgoing_timed |>
+  count(minute_key, name = "outgoing_transactions")
+
+outgoing_events <- outgoing_timed |>
+  group_by(minute_key) |>
+  filter(n() >= outgoing_min_per_minute) |>
+  ungroup() |>
+  arrange(date_time, source_row) |>
+  mutate(serial = row_number(),
+    window_no = match(minute_key, unique(minute_key)),
+    day = format(date_time, "%Y-%m-%d", tz = case_tz),
+    time = format(date_time, "%H:%M:%S", tz = case_tz),
+    hour_of_day = lubridate::hour(date_time) +
+      lubridate::minute(date_time) / 60)
+
+outgoing_windows <- outgoing_events |>
+  group_by(window_no) |>
+  summarise(
+    date = first(day),
+    minute_window = paste0(
+      substr(first(minute_key), 12, 16), ":00 - ",
+      substr(first(minute_key), 12, 16), ":59"),
+    outgoing_transactions = n(),
+    outgoing_bdt = sum(amount),
+    distinct_mobile_numbers = n_distinct(counterparty_key),
+    numbers_in_time_order = paste(time, counterparty_code, collapse = "; "),
+    .groups = "drop")
+
+outgoing_detail <- outgoing_events |>
+  transmute(serial, window_no, date = day, time,
+    counterparty_identifier = counterparty_code,
+    mobile_number = counterparty_key,
+    counterparty_kind, direction, transaction_type,
+    amount_bdt = amount, transaction_id, record_ref,
+    source_file, source_sheet, source_row)
+
+outgoing_numbers <- outgoing_events |>
+  group_by(counterparty_code) |>
+  summarise(
+    counterparty_kind = first(counterparty_kind),
+    busy_minutes = n_distinct(window_no),
+    outgoing_transactions = n(),
+    outgoing_bdt = sum(amount),
+    first_seen = paste(first(day), first(time)),
+    last_seen = paste(last(day), last(time)),
+    .groups = "drop") |>
+  arrange(desc(busy_minutes), desc(outgoing_transactions), counterparty_code)
+
+outgoing_points <- outgoing_events |>
+  group_by(window_no) |>
+  summarise(date = as.Date(first(day)),
+    hour_of_day = first(hour_of_day),
+    outgoing_transactions = n(),
+    .groups = "drop")
+
+outgoing_summary <- data.frame(
+  metric = c(
+    "Eligible outgoing mobile events with known time",
+    "Minimum outgoing events per calendar minute",
+    "Outgoing burst calendar minutes",
+    "Unique outgoing source events in burst minutes",
+    "Percent of outgoing timed events in burst minutes",
+    "Peak outgoing calendar-minute count",
+    "Non-mobile/System outgoing events excluded"),
+  value = c(
+    nrow(outgoing_timed),
+    outgoing_min_per_minute,
+    nrow(outgoing_windows),
+    nrow(outgoing_events),
+    if (nrow(outgoing_timed)) 100 * nrow(outgoing_events) / nrow(outgoing_timed) else NA_real_,
+    max(c(0L, outgoing_minute_counts$outgoing_transactions)),
+    sum(flows$time_known & flows$direction == "Outgoing" &
+      !is_mobile(flows$counterparty_key), na.rm = TRUE)))
+
+outgoing19e <- list(
+  data = list(
+    outgoing_timed = outgoing_timed,
+    outgoing_minute_counts = outgoing_minute_counts,
+    outgoing_events = outgoing_events,
+    outgoing_windows = outgoing_windows,
+    outgoing_detail = outgoing_detail,
+    outgoing_numbers = outgoing_numbers,
+    outgoing_points = outgoing_points,
+    outgoing_summary = outgoing_summary),
+  input_file = input_file,
+  subject_key = subject_key,
+  sheet_name = sheet_name,
+  case_tz = case_tz,
+  outgoing_min_per_minute = outgoing_min_per_minute)
+
+restore_outgoing19e <- function() {
+  if (!exists("outgoing19e", envir = .GlobalEnv)) {
+    stop("Run the complete 19E block first.")
+  }
+  list2env(outgoing19e$data, envir = .GlobalEnv)
+  invisible(NULL)
+}
+
+if (nrow(outgoing_events)) {
+  p19e_timeline <- safe_plot(
+    ggplot(outgoing_points,
+      aes(date, hour_of_day, size = outgoing_transactions)) +
+      geom_point(colour = rust, alpha = 0.65) +
+      scale_size_area(max_size = 9) +
+      scale_y_continuous(limits = c(0, 24), breaks = seq(0, 24, by = 3),
+        labels = sprintf("%02d:00", seq(0, 24, by = 3))) +
+      labs(title = title_for("when did outgoing burst minutes occur?"),
+        subtitle = paste("One dot = one calendar minute with at least",
+          outgoing_min_per_minute, "eligible mobile outgoing transactions"),
+        x = "Date", y = "Time of day (Asia/Dhaka)",
+        size = "Outgoing events"),
+    "19E_outgoing_burst_timeline")
+} else {
+  p19e_timeline <- empty_plot("outgoing burst minutes",
+    "No minutes meet the outgoing burst threshold.")
+}
+show_step(p19e_timeline, outgoing_points, "19E_outgoing_burst_timeline")
+
+if (nrow(outgoing_numbers)) {
+  top_outgoing_numbers <- outgoing_numbers |> head(top_n)
+  outgoing_bars <- outgoing_events |>
+    filter(counterparty_code %in% top_outgoing_numbers$counterparty_code) |>
+    count(counterparty_code, name = "outgoing_transactions")
+  outgoing_bar_totals <- outgoing_numbers |>
+    filter(counterparty_code %in% top_outgoing_numbers$counterparty_code)
+  outgoing_bar_totals$counterparty_code <- factor(
+    outgoing_bar_totals$counterparty_code,
+    levels = outgoing_bar_totals$counterparty_code[
+      order(outgoing_bar_totals$outgoing_transactions)])
+  p19e_numbers <- safe_plot(
+    ggplot(outgoing_bars,
+      aes(reorder(counterparty_code, outgoing_transactions, sum),
+        outgoing_transactions)) +
+      geom_col(fill = rust) +
+      geom_text(aes(label = outgoing_transactions),
+        hjust = -0.15, colour = navy, size = 3.5) +
+      coord_flip() +
+      scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+      labs(title = title_for("outgoing counterparties in burst minutes"),
+        x = "Recorded mobile identifier",
+        y = "Eligible outgoing events"),
+    "19E_outgoing_burst_numbers")
+} else {
+  p19e_numbers <- empty_plot("outgoing burst counterparties",
+    "No qualifying outgoing mobile counterparties.")
+}
+show_step(p19e_numbers, outgoing_numbers, "19E_outgoing_burst_numbers")
+
+outgoing19e_pages <- character()
+if (nrow(outgoing_events)) {
+  busiest_outgoing_window <- outgoing_windows$window_no[
+    which.max(outgoing_windows$outgoing_transactions)]
+  busiest_outgoing_total <- outgoing_windows$outgoing_transactions[
+    match(busiest_outgoing_window, outgoing_windows$window_no)]
+  busiest_outgoing_events <- outgoing_events |>
+    filter(window_no == busiest_outgoing_window)
+  outgoing_chunks <- split(
+    busiest_outgoing_events,
+    ceiling(seq_len(nrow(busiest_outgoing_events)) / 10L))
+
+  for (chunk_number in seq_along(outgoing_chunks)) {
+    one <- outgoing_chunks[[chunk_number]] |>
+      mutate(
+        row = rev(row_number()),
+        from_x = 0.98,
+        to_x = 0.02,
+        text = paste0(time, "   BDT ",
+          format(amount, big.mark = ",", trim = TRUE)))
+
+    p19e_chunk <- ggplot(one) +
+      geom_segment(aes(x = from_x, xend = to_x, y = row, yend = row),
+        colour = rust, linewidth = 0.9,
+        arrow = grid::arrow(length = grid::unit(0.12, "inches"),
+          type = "closed")) +
+      geom_text(aes(0.5, row, label = text),
+        vjust = -0.6, size = 3.5) +
+      geom_text(aes(-0.02, row, label = counterparty_code),
+        hjust = 1, size = 3.8) +
+      annotate("text", x = 1.02, y = (nrow(one) + 1) / 2,
+        label = case_alias, hjust = 0, fontface = "bold",
+        colour = navy) +
+      scale_x_continuous(limits = c(-0.35, 1.35)) +
+      scale_y_continuous(limits = c(0.5, nrow(one) + 0.8)) +
+      theme_void() +
+      theme(plot.title = element_text(face = "bold"),
+        plot.margin = margin(8, 20, 8, 20)) +
+      labs(title = title_for("outgoing events in the busiest calendar minute"),
+        subtitle = paste0(
+          one$day[1], ", ", substr(one$time[1], 1, 5),
+          " | Page ", chunk_number, " of ", length(outgoing_chunks),
+          " | ", busiest_outgoing_total, " eligible mobile outgoing events"),
+        caption = "Arrow from wallet = outgoing. Equal-time source-row order is display order.")
+
+    page_file <- file.path(output_dir,
+      sprintf("19E_busiest_outgoing_minute_%02d.png", chunk_number))
+    tryCatch({
+      grDevices::png(page_file, width = 12, height = 7,
+        units = "in", res = 200, bg = "white")
+      print(p19e_chunk)
+      grDevices::dev.off()
+      outgoing19e_pages <- c(outgoing19e_pages, page_file)
+    }, error = function(e) {
+      active_devices <- grDevices::dev.list()
+      if (length(active_devices)) grDevices::dev.off()
+      record_plot_error(
+        sprintf("19E_busiest_outgoing_minute_%02d", chunk_number),
+        "PNG", e)
+    })
+  }
+}
+
+outgoing_busiest_table <- outgoing_detail |>
+  filter(window_no == if (nrow(outgoing_windows))
+    outgoing_windows$window_no[
+      which.max(outgoing_windows$outgoing_transactions)]
+    else NA_integer_)
+show_step(
+  if (nrow(outgoing_events))
+    safe_plot(ggplot(outgoing_detail |>
+        filter(window_no == outgoing_windows$window_no[
+          which.max(outgoing_windows$outgoing_transactions)]) |>
+        mutate(event_row = seq_len(n())) ,
+      aes(event_row, amount_bdt)) +
+      geom_col(fill = rust) +
+      scale_y_continuous(labels = bdt_labels) +
+      labs(title = title_for("amounts in the busiest outgoing minute"),
+        x = "Event order", y = "Outgoing principal (BDT)"),
+      "19E_busiest_outgoing_minute")
+  else empty_plot("busiest outgoing minute",
+    "No outgoing minute meets the threshold."),
+  outgoing_busiest_table,
+  "19E_busiest_outgoing_minute",
+  height = 7)
+
+if (isTRUE(save_outputs) && isTRUE(export_excel)) {
+  tryCatch({
+    outgoing_workbook <- openxlsx::createWorkbook()
+    outgoing_sheets <- list(
+      "Summary" = outgoing_summary,
+      "Burst minutes" = outgoing_windows,
+      "Transactions" = outgoing_detail,
+      "Counterparties" = outgoing_numbers,
+      "Run information" = run_information())
+    for (sheet_name in names(outgoing_sheets)) {
+      sheet_data <- export_frame(outgoing_sheets[[sheet_name]])
+      add_text_sheet(outgoing_workbook, sheet_name, sheet_data)
+      if (ncol(sheet_data)) {
+        openxlsx::addStyle(
+          outgoing_workbook, sheet_name,
+          openxlsx::createStyle(
+            halign = "center", valign = "center", wrapText = FALSE),
+          rows = seq_len(nrow(sheet_data) + 1L),
+          cols = seq_len(ncol(sheet_data)),
+          gridExpand = TRUE, stack = TRUE)
+        numeric_columns <- intersect(
+          c("outgoing_transactions", "outgoing_bdt", "amount_bdt",
+            "outgoing_bdt", "value", "outgoing_transactions"),
+          names(sheet_data))
+        for (column_name in unique(numeric_columns)) {
+          column_number <- match(column_name, names(sheet_data))
+          number_format <- if (grepl("transactions|^value$", column_name))
+            "#,##0" else "#,##0.00"
+          openxlsx::addStyle(
+            outgoing_workbook, sheet_name,
+            openxlsx::createStyle(
+              halign = "center", valign = "center", wrapText = FALSE,
+              numFmt = number_format),
+            rows = seq_len(nrow(sheet_data) + 1L),
+            cols = column_number,
+            gridExpand = TRUE, stack = TRUE)
+        }
+      }
+    }
+    openxlsx::saveWorkbook(
+      outgoing_workbook,
+      file.path(output_dir, "19E_outgoing_burst_report.xlsx"),
+      overwrite = TRUE)
+    message("Outgoing burst Excel saved: ",
+      file.path(output_dir, "19E_outgoing_burst_report.xlsx"))
+  }, error = function(e) message(
+    "Outgoing burst Excel export failed: ", conditionMessage(e)))
+}
+
+message("19E ready: ", nrow(outgoing_windows),
+  " outgoing burst minutes with at least ",
+  outgoing_min_per_minute, " mobile outgoing transactions.")
+
+
 # 20. Optional: combine the graphs already demonstrated into a PDF ----
 
 
