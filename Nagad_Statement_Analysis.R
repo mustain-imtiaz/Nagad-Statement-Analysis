@@ -2269,6 +2269,197 @@ message("19E ready: ", nrow(outgoing_windows),
   outgoing_min_per_minute, " mobile outgoing transactions.")
 
 
+# 19F. Burst-minute month and hour map ----
+
+
+
+
+require_prepared()
+
+# Enter the minimum calendar-minute event count in the popup.
+# The default is 10 when no number is entered.
+burst_map_min_transactions <- 10L
+if (interactive()) {
+  entered_burst_min <- tryCatch({
+    if (.Platform$OS.type == "windows") {
+      utils::winDialogString(
+        "Minimum burst transactions per minute",
+        as.character(burst_map_min_transactions))
+    } else if (capabilities("tcltk")) {
+      tcltk::tkmessageBox(
+        type = "ok", message = "Enter the minimum number in RStudio.")
+      readline("Minimum transactions per calendar minute [10]: ")
+    } else {
+      readline("Minimum transactions per calendar minute [10]: ")
+    }
+  }, error = function(e) "")
+  if (nzchar(trimws(entered_burst_min))) {
+    parsed_burst_min <- suppressWarnings(as.integer(trimws(entered_burst_min)))
+    if (!is.na(parsed_burst_min) && parsed_burst_min >= 1L &&
+        parsed_burst_min == suppressWarnings(as.numeric(trimws(entered_burst_min)))) {
+      burst_map_min_transactions <- parsed_burst_min
+    } else {
+      message("Invalid burst threshold; using 10 transactions.")
+      burst_map_min_transactions <- 10L
+    }
+  }
+}
+
+burst_map_events <- flows |>
+  filter(time_known, is_mobile(counterparty_key)) |>
+  mutate(minute_key = format(date_time, "%Y-%m-%d %H:%M", tz = case_tz),
+    month = lubridate::floor_date(date_time, "month"),
+    hour_of_day = lubridate::hour(date_time) +
+      lubridate::minute(date_time) / 60)
+
+burst_map_counts <- burst_map_events |>
+  count(minute_key, name = "transactions")
+
+burst_map_windows <- burst_map_events |>
+  group_by(minute_key) |>
+  filter(n() >= burst_map_min_transactions) |>
+  summarise(
+    date_time = first(date_time),
+    month = first(lubridate::floor_date(date_time, "month")),
+    hour_of_day = first(lubridate::hour(date_time) +
+      lubridate::minute(date_time) / 60),
+    transactions = n(),
+    incoming = sum(direction == "Incoming"),
+    outgoing = sum(direction == "Outgoing"),
+    incoming_bdt = sum(amount[direction == "Incoming"]),
+    outgoing_bdt = sum(amount[direction == "Outgoing"]),
+    total_bdt = sum(amount),
+    distinct_mobile_numbers = n_distinct(counterparty_key),
+    mix = if (all(direction == "Incoming")) "Incoming only"
+      else if (all(direction == "Outgoing")) "Outgoing only"
+      else "Both",
+    .groups = "drop") |>
+  arrange(date_time) |>
+  mutate(month = as.Date(month))
+
+burst_map_detail <- burst_map_events |>
+  filter(minute_key %in% burst_map_windows$minute_key) |>
+  transmute(
+    minute_key, date = format(date_time, "%Y-%m-%d", tz = case_tz),
+    time = format(date_time, "%H:%M:%S", tz = case_tz),
+    mobile_number = counterparty_key,
+    counterparty_identifier = counterparty_code,
+    counterparty_kind, direction, transaction_type,
+    amount_bdt = amount, transaction_id, record_ref,
+    source_file, source_sheet, source_row)
+
+burst_map_numbers <- burst_map_detail |>
+  group_by(mobile_number) |>
+  summarise(
+    burst_minutes = n_distinct(minute_key),
+    transactions = n(),
+    incoming = sum(direction == "Incoming"),
+    outgoing = sum(direction == "Outgoing"),
+    total_bdt = sum(amount_bdt),
+    .groups = "drop") |>
+  arrange(desc(transactions), desc(total_bdt), mobile_number)
+
+if (nrow(burst_map_windows)) {
+  month_limits <- range(burst_map_windows$month)
+  month_breaks <- seq(min(burst_map_windows$month),
+    max(burst_map_windows$month), by = "month")
+
+  p19f <- safe_plot(
+    ggplot(burst_map_windows,
+      aes(month, hour_of_day,
+        size = total_bdt, colour = mix)) +
+      geom_point(alpha = 0.68) +
+      scale_size_area(name = "Total principal (BDT)",
+        max_size = 11,
+        labels = scales::label_number(big.mark = ",", accuracy = 1)) +
+      scale_colour_manual(values = c(
+        "Incoming only" = teal,
+        "Outgoing only" = rust,
+        "Both" = "#6A4C93"),
+        name = NULL) +
+      scale_x_date(
+        breaks = month_breaks,
+        date_labels = "%b\n%Y",
+        limits = month_limits,
+        expand = expansion(mult = c(0.02, 0.02))) +
+      scale_y_continuous(
+        limits = c(0, 24),
+        breaks = 0:24,
+        labels = function(x) sprintf("%02d:00", x),
+        expand = expansion(mult = c(0.01, 0.01))) +
+      labs(
+        title = title_for("burst transactions by month and hour"),
+        subtitle = paste(
+          "Mobile events | Calendar-minute threshold:",
+          burst_map_min_transactions, "transactions"),
+        x = "Month", y = "Time of day (Asia/Dhaka)",
+        caption = "Dot size represents total principal in that calendar minute; dot colour shows direction mix.") +
+      theme(
+        panel.grid.major = element_line(colour = "#DDE5E8"),
+        panel.grid.minor = element_blank()),
+    "19F_burst_month_hour_map")
+} else {
+  p19f <- empty_plot(
+    "burst transactions by month and hour",
+    paste("No calendar minute contains",
+      burst_map_min_transactions, "or more mobile transactions."))
+}
+
+show_step(p19f, burst_map_windows,
+  "19F_burst_month_hour_map", width = 16, height = 9)
+
+if (isTRUE(save_outputs) && isTRUE(export_excel)) {
+  tryCatch({
+    burst_workbook <- openxlsx::createWorkbook()
+    burst_sheets <- list(
+      "Summary" = data.frame(
+        metric = c(
+          "Minimum transactions per calendar minute",
+          "Burst calendar minutes",
+          "Transactions in burst minutes",
+          "Incoming transactions",
+          "Outgoing transactions",
+          "Total principal in burst minutes"),
+        value = c(
+          burst_map_min_transactions,
+          nrow(burst_map_windows),
+          sum(burst_map_windows$transactions),
+          sum(burst_map_windows$incoming),
+          sum(burst_map_windows$outgoing),
+          sum(burst_map_windows$total_bdt))),
+      "Burst minutes" = burst_map_windows,
+      "Transactions" = burst_map_detail,
+      "Mobile numbers" = burst_map_numbers,
+      "Run information" = run_information())
+
+    for (sheet_name in names(burst_sheets)) {
+      sheet_data <- export_frame(burst_sheets[[sheet_name]])
+      add_text_sheet(burst_workbook, sheet_name, sheet_data)
+      if (ncol(sheet_data)) {
+        openxlsx::addStyle(
+          burst_workbook, sheet_name,
+          openxlsx::createStyle(
+            halign = "center", valign = "center", wrapText = FALSE),
+          rows = seq_len(nrow(sheet_data) + 1L),
+          cols = seq_len(ncol(sheet_data)),
+          gridExpand = TRUE, stack = TRUE)
+      }
+    }
+    openxlsx::saveWorkbook(
+      burst_workbook,
+      file.path(output_dir, "19F_burst_month_hour_report.xlsx"),
+      overwrite = TRUE)
+    message("Burst month-hour Excel saved: ",
+      file.path(output_dir, "19F_burst_month_hour_report.xlsx"))
+  }, error = function(e) message(
+    "Burst month-hour Excel export failed: ", conditionMessage(e)))
+}
+
+message("19F ready: ", nrow(burst_map_windows),
+  " burst minutes at a threshold of ",
+  burst_map_min_transactions, " transactions.")
+
+
 # 20. Optional: combine the graphs already demonstrated into a PDF ----
 
 
