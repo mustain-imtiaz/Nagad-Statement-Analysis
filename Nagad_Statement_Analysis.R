@@ -1435,54 +1435,118 @@ show_step(p18, rapid_pairs, "18_rapid_next_outgoing_records")
 
 
 require_prepared()
-# Top 8 endpoints on each side, using only this wallet's own statement.
+# Top 10 endpoints on each side, using only this wallet's own statement.
+# Amount labels on the lines are shown in thousands (K).
 # An identifier may appear on both sides when the counterparty has two-way activity.
 # The diagram does NOT show any counterparty's further transfers or ownership.
-# This uses ggplot2 only: no extra network package is required.
+
+incoming_total <- flows |> filter(direction == "Incoming") |> nrow()
+outgoing_total <- flows |> filter(direction == "Outgoing") |> nrow()
 
 network_in <- flows |> filter(direction == "Incoming") |>
   group_by(counterparty_code) |>
-  summarise(principal_bdt = sum(amount), .groups = "drop") |>
-  arrange(desc(principal_bdt)) |> head(8) |>
-  mutate(x = 0, y = seq_len(n()) - (n() + 1) / 2,
-         xend = 1, yend = 0, direction = "Incoming")
+  summarise(records = n(), principal_bdt = sum(amount), .groups = "drop") |>
+  arrange(desc(principal_bdt), desc(records)) |> head(10) |>
+  mutate(y = seq_len(n()),
+         transaction_share = if (incoming_total > 0) records / incoming_total else NA_real_,
+         direction = "Incoming")
+
 network_out <- flows |> filter(direction == "Outgoing") |>
   group_by(counterparty_code) |>
-  summarise(principal_bdt = sum(amount), .groups = "drop") |>
-  arrange(desc(principal_bdt)) |> head(8) |>
-  mutate(x = 1, y = 0, xend = 2,
-         yend = seq_len(n()) - (n() + 1) / 2, direction = "Outgoing")
-network_edges <- bind_rows(network_in, network_out)
+  summarise(records = n(), principal_bdt = sum(amount), .groups = "drop") |>
+  arrange(desc(principal_bdt), desc(records)) |> head(10) |>
+  mutate(y = seq_len(n()),
+         transaction_share = if (outgoing_total > 0) records / outgoing_total else NA_real_,
+         direction = "Outgoing")
+
+host_y <- (max(nrow(network_in), nrow(network_out), 1) + 1) / 2
+
+incoming_edges <- network_in |>
+  transmute(counterparty_code, direction,
+            records, principal_bdt, transaction_share,
+            x = 0, y = y, xend = 1, yend = host_y)
+outgoing_edges <- network_out |>
+  transmute(counterparty_code, direction,
+            records, principal_bdt, transaction_share,
+            x = 1, y = host_y, xend = 2, yend = y)
+network_edges <- bind_rows(incoming_edges, outgoing_edges)
+
 if (nrow(network_edges) > 0) {
   nodes_in <- network_in |>
     transmute(x = 0, y, label = counterparty_code)
   nodes_out <- network_out |>
-    transmute(x = 2, y = yend, label = counterparty_code)
+    transmute(x = 2.2, y, label = counterparty_code)
   nodes <- bind_rows(nodes_in, nodes_out,
-                     tibble(x = 1, y = 0, label = case_alias))
+                     tibble(x = 1, y = host_y, label = case_alias))
+  incoming_labels <- incoming_edges |>
+    mutate(x = 0.35, y = y,
+             label = paste0(scales::number(principal_bdt / 1000,
+                                           accuracy = 0.1, trim = TRUE), "K"))
+  outgoing_labels <- outgoing_edges |>
+    mutate(x = 2.75, y = yend,
+             label = paste0(scales::number(principal_bdt / 1000,
+                                           accuracy = 0.1, trim = TRUE), "K"))
+  outgoing_amount_column <- outgoing_labels
+  outgoing_labels <- tibble()
+  outgoing_elbows <- outgoing_edges |>
+    transmute(counterparty_code, principal_bdt,
+              x_vertical = 1.5, y_top = host_y, y_bottom = yend,
+              x_horizontal_start = 1.5, x_horizontal_end = 2.2,
+              y_horizontal = yend)
+  edge_labels <- bind_rows(incoming_labels, outgoing_labels)
+  row_count <- max(nrow(network_in), nrow(network_out), 1)
   p19 <- safe_plot({
 ggplot() +
-    geom_segment(data = network_edges,
-                 aes(x = x, y = y, xend = xend, yend = yend,
-                     linewidth = principal_bdt, colour = direction),
+      geom_segment(data = incoming_edges,
+                   aes(x = x, y = y, xend = xend, yend = yend,
+                       linewidth = principal_bdt),
                  alpha = 0.55,
+                   colour = teal,
                  arrow = grid::arrow(length = grid::unit(0.09, "inches"),
                                      type = "closed")) +
+    geom_segment(aes(x = 1, y = host_y, xend = 1.5, yend = host_y),
+                 linewidth = 1.2, colour = rust, alpha = 0.55) +
+    geom_segment(data = outgoing_elbows,
+                 aes(x = x_vertical, y = pmin(y_top, y_bottom),
+                     xend = x_vertical, yend = pmax(y_top, y_bottom)),
+                 linewidth = 1.0, colour = rust, alpha = 0.55) +
+    geom_segment(data = outgoing_elbows,
+                 aes(x = x_horizontal_start, y = y_horizontal,
+                     xend = x_horizontal_end, yend = y_horizontal,
+                     linewidth = principal_bdt),
+                 alpha = 0.55, colour = rust,
+                 arrow = grid::arrow(length = grid::unit(0.09, "inches"),
+                                     type = "closed")) +
+    geom_label(data = edge_labels, aes(x, y, label = label),
+               size = 2.7, colour = navy, fill = "white",
+               label.padding = grid::unit(0.12, "lines"), label.size = 0.2) +
+    geom_label(data = outgoing_amount_column, aes(x, y, label = label),
+               size = 2.7, colour = rust, fill = "white",
+               label.padding = grid::unit(0.12, "lines"), label.size = 0.2) +
     geom_label(data = nodes, aes(x, y, label = label),
                colour = navy, fill = "white", size = 4) +
-    scale_colour_manual(values = flow_colours) +
+    annotate("text", x = 0, y = row_count + 0.8,
+             label = "Top 10 incoming numbers", fontface = "bold", colour = teal) +
+    annotate("text", x = 1, y = row_count + 0.8,
+             label = "Analysed number", fontface = "bold", colour = navy) +
+    annotate("text", x = 2.2, y = row_count + 0.8,
+             label = "Top 10 outgoing numbers", fontface = "bold", colour = rust) +
+    annotate("text", x = 2.75, y = row_count + 0.8,
+             label = "Amount sent (K)", fontface = "bold", colour = rust) +
     scale_linewidth_continuous(range = c(0.4, 2.8), guide = "none") +
-    scale_x_continuous(limits = c(-0.2, 2.2)) +
+    scale_x_continuous(limits = c(-0.4, 3.15)) +
+    scale_y_continuous(limits = c(0.2, row_count + 1.2)) +
     theme_void() + theme(legend.position = "bottom") +
     labs(title = title_for("top counterparty flow network"),
-         subtitle = "Incoming endpoints on the left; outgoing endpoints on the right",
+         subtitle = "Each line shows the counterparty's principal amount in thousands (K)",
          colour = NULL,
-         caption = "Top 8 on each side. Numbers do not verify who the person is; only direct statement links.")
+         caption = "Top 10 on each side by principal amount. Numbers do not verify who the person is; only direct statement links.")
 }, "section_19")
 } else p19 <- empty_plot("counterparty network", "No classified direct flows.")
 show_step(p19, network_edges |>
-            select(counterparty_code, direction, principal_bdt),
-          "19_counterparty_network")
+            select(counterparty_code, direction, records, principal_bdt,
+                   transaction_share),
+          "19_counterparty_network", width = 16, height = 12)
 
 
 
