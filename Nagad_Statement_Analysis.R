@@ -1428,132 +1428,177 @@ show_step(p18, rapid_pairs, "18_rapid_next_outgoing_records")
 
 
 
-# 19. Incoming -> analysed wallet -> outgoing ----
-
-
-
-# Run after your original setup and data preparation.
+# 19B. Counterparty concentration and two-way activity -----------------------
+# Run after the original preparation step. Does not replace Section 19.
+# Assumes one record per transaction, positive principal amounts in BDT,
+# and identifiers stored as text so that leading zeros are preserved.
 library(dplyr)
 library(ggplot2)
 require_prepared()
 
-# Rank each direction separately. Shares use ALL records in that direction.
-top_counterparties <- function(side) {
-  rows <- flows |>
-    ungroup() |>
-    filter(direction == .env$side)
-  total <- nrow(rows)
-
-  rows |>
-    group_by(counterparty_code) |>
-    summarise(records = n(), principal_bdt = sum(amount), .groups = "drop") |>
-    arrange(desc(principal_bdt), desc(records), counterparty_code) |>
-    slice_head(n = 10) |>
-    mutate(direction = .env$side, transaction_share = records / max(total, 1))
-}
-
-network_in  <- top_counterparties("Incoming")
-network_out <- top_counterparties("Outgoing")
-row_count <- max(nrow(network_in), nrow(network_out), 1)
-host_y <- (row_count + 1) / 2
-
-# Centre shorter lists and put the largest amount at the top.
-row_positions <- function(k) host_y + (k + 1) / 2 - seq_len(k)
-network_in$row_y  <- row_positions(nrow(network_in))
-network_out$row_y <- row_positions(nrow(network_out))
-
-# Keep each counterparty's row separate from the wallet's y coordinate.
-incoming_edges <- network_in |>
-  mutate(x = 0, y = row_y, xend = 1, yend = host_y)
-outgoing_edges <- network_out |>
-  mutate(x = 1, y = host_y, xend = 2.04, yend = row_y)
-network_edges <- bind_rows(incoming_edges, outgoing_edges)
-
-format_k <- function(bdt) {
-  scales::number(bdt / 1000, accuracy = 0.1, big.mark = ",", suffix = "K")
-}
-
-if (nrow(network_edges) > 0) {
-  nodes <- bind_rows(
-    network_in  |> transmute(x = 0, y = row_y, label = as.character(counterparty_code)),
-    network_out |> transmute(x = 2.2, y = row_y, label = as.character(counterparty_code)),
-    tibble::tibble(x = 1, y = host_y, label = as.character(case_alias))
-  )
-
-  # Place incoming amounts on the diagonal lines at x = 0.35.
-  incoming_labels <- incoming_edges |>
-    transmute(label_x = 0.35,
-              label_y = y + (label_x - x) / (xend - x) * (yend - y),
-              label = format_k(principal_bdt))
-  # Draw arrowheads before the lines converge so each one stays visible.
-  incoming_arrows <- incoming_edges |>
-    mutate(tip_x = 0.57, tip_y = y + (tip_x - x) / (xend - x) * (yend - y))
-  outgoing_labels <- outgoing_edges |>
-    transmute(label_x = 2.75, label_y = yend, label = format_k(principal_bdt))
-
-  # Draw the shared outgoing connector once, only when there are recipients.
-  connector <- tibble::tibble(x = numeric(), y = numeric(),
-                              xend = numeric(), yend = numeric())
-  if (nrow(outgoing_edges) > 0) {
-    span <- range(c(host_y, outgoing_edges$yend))
-    connector <- tibble::tibble(
-      x = c(1, 1.5), y = c(host_y, span[1]),
-      xend = c(1.5, 1.5), yend = c(host_y, span[2])
-    ) |> filter(x != xend | y != yend)
+counterparty_insights <- function(flows, wallet, period = "", unknown_codes = c(
+    "", "NA", "N/A", "NULL", "UNKNOWN", "MISSING", "UNIDENTIFIED", "NOT AVAILABLE")) {
+  tx <- flows |> ungroup() |>
+    filter(direction %in% c("Incoming", "Outgoing")) |>
+    transmute(id = trimws(as.character(counterparty_code)), direction, amount)
+  if (!is.numeric(tx$amount) || any(!is.finite(tx$amount)) || any(tx$amount < 0))
+    stop("Check flows$amount. Use finite, non-negative principal amounts in BDT.")
+  if (is.numeric(flows$counterparty_code))
+    warning("Numeric IDs can lose leading zeros. Check the original text identifiers.")
+  tx$id[toupper(tx$id) %in% toupper(unknown_codes)] <- NA_character_
+  ni <- sum(tx$direction == "Incoming")
+  no <- nrow(tx) - ni
+  ti <- sum(tx$amount[tx$direction == "Incoming"])
+  to <- sum(tx$amount[tx$direction == "Outgoing"])
+  missing_n <- sum(is.na(tx$id))
+  missing_bdt <- sum(tx$amount[is.na(tx$id)])
+  frac <- function(x, total) if (total > 0) x / total else rep(NA_real_, length(x))
+  tab <- tx |> filter(!is.na(id)) |> group_by(counterparty_code = id) |>
+    summarise(
+      incoming_n = sum(direction == "Incoming"),
+      outgoing_n = sum(direction == "Outgoing"),
+      incoming_bdt = sum(amount[direction == "Incoming"]),
+      outgoing_bdt = sum(amount[direction == "Outgoing"]), .groups = "drop"
+    ) |>
+    mutate(
+      net_received_bdt = incoming_bdt - outgoing_bdt,
+      gross_bdt = incoming_bdt + outgoing_bdt,
+      two_way = incoming_n > 0 & outgoing_n > 0,
+      incoming_value_share = frac(incoming_bdt, ti),
+      outgoing_value_share = frac(outgoing_bdt, to),
+      incoming_record_share = frac(incoming_n, ni),
+      outgoing_record_share = frac(outgoing_n, no),
+      avg_received_bdt = incoming_bdt / na_if(incoming_n, 0L),
+      avg_sent_bdt = outgoing_bdt / na_if(outgoing_n, 0L)
+    )
+  rank_side <- function(value, count) {
+    ix <- which(count > 0)
+    ix <- ix[order(-value[ix], -count[ix], tab$counterparty_code[ix])]
+    r <- rep(NA_integer_, length(value))
+    r[ix] <- seq_along(ix)
+    r
   }
-
-  arrow_tip <- grid::arrow(length = grid::unit(0.10, "inches"), type = "closed")
-  p19 <- safe_plot({
-    ggplot() +
-      geom_segment(data = incoming_arrows,
-                   aes(x = tip_x, y = tip_y, xend = xend, yend = yend,
-                       linewidth = principal_bdt),
-                   colour = teal, alpha = 0.75) +
-      geom_segment(data = incoming_arrows,
-                   aes(x, y, xend = tip_x, yend = tip_y, linewidth = principal_bdt),
-                   colour = teal, alpha = 0.75, arrow = arrow_tip) +
-      geom_segment(data = connector, aes(x, y, xend = xend, yend = yend),
-                   colour = rust, linewidth = 1, alpha = 0.75) +
-      geom_segment(data = outgoing_edges,
-                   aes(x = 1.5, y = yend, xend = xend, yend = yend,
-                       linewidth = principal_bdt),
-                   colour = rust, alpha = 0.75, arrow = arrow_tip) +
-      geom_label(data = incoming_labels, aes(label_x, label_y, label = label),
-                 size = 3.2, colour = teal, fill = "white",
-                 label.padding = grid::unit(0.14, "lines")) +
-      geom_label(data = outgoing_labels, aes(label_x, label_y, label = label),
-                 size = 3.2, colour = rust, fill = "white",
-                 label.padding = grid::unit(0.14, "lines")) +
-      geom_label(data = nodes, aes(x, y, label = label),
-                 colour = navy, fill = "white", size = 4) +
-      annotate("text", x = 0, y = row_count + 0.8,
-               label = "Top 10 incoming numbers", fontface = "bold", colour = teal) +
-      annotate("text", x = 1, y = row_count + 0.8,
-               label = "Analysed number", fontface = "bold", colour = navy) +
-      annotate("text", x = 2.2, y = row_count + 0.8,
-               label = "Top 10 outgoing numbers", fontface = "bold", colour = rust) +
-      annotate("text", x = 2.75, y = row_count + 0.8,
-               label = "Amount sent (K)", fontface = "bold", colour = rust) +
-      scale_linewidth_continuous(range = c(0.4, 2.8), guide = "none") +
-      scale_x_continuous(limits = c(-0.4, 3.15)) +
-      scale_y_continuous(limits = c(0.2, row_count + 1.2)) +
-      theme_void() +
-      theme(plot.margin = margin(12, 18, 12, 18),
-            plot.title = element_text(face = "bold", colour = navy)) +
-      labs(title = title_for("top counterparty flow network"),
-           subtitle = "Ranked by total principal in each direction. K = 1,000 BDT. Thicker arrows indicate larger amounts.",
-           caption = "Only direct transfers in this wallet's statement are shown. A number can appear on both sides. Ownership is unverified.")
-  }, "section_19")
-} else {
-  p19 <- empty_plot("counterparty network", "No classified direct flows.")
+  tab$incoming_rank <- rank_side(tab$incoming_bdt, tab$incoming_n)
+  tab$outgoing_rank <- rank_side(tab$outgoing_bdt, tab$outgoing_n)
+  tab <- tab |> arrange(desc(gross_bdt), counterparty_code)
+  side <- function(r, count, value, share) {
+    ix <- which(r <= 10)
+    ix <- ix[order(r[ix])]
+    n <- length(ix)
+    tibble::tibble(id = tab$counterparty_code[ix], both = tab$two_way[ix],
+                   count = count[ix], value = value[ix], share = share[ix],
+                   y = 45 + ( (n + 1) / 2 - seq_len(n) ) * 5.45,
+                   port = 45 + ( (n + 1) / 2 - seq_len(n) ) * 1.55)
+  }
+  left <- side(tab$incoming_rank, tab$incoming_n, tab$incoming_bdt, tab$incoming_value_share)
+  right <- side(tab$outgoing_rank, tab$outgoing_n, tab$outgoing_bdt, tab$outgoing_value_share)
+  money <- function(x) formatC(x, format = "f", digits = 0, big.mark = ",")
+  pct <- function(x) ifelse(is.na(x), "n/a", sprintf("%.1f%%", x * 100))
+  coverage <- function(d, total, k) frac(sum(head(d$value, k)), total)
+  totals <- tibble::tibble(
+    direction = c("Incoming","Outgoing"), records = c(ni,no), principal_bdt = c(ti,to),
+    known_ids = c(sum(tab$incoming_n > 0), sum(tab$outgoing_n > 0)),
+    top3_share = c(coverage(left,ti,3), coverage(right,to,3)),
+    shown_share = c(coverage(left,ti,10), coverage(right,to,10)),
+    unidentified_bdt = c(ti - sum(tab$incoming_bdt), to - sum(tab$outgoing_bdt))
+  )
+  ink <- "#132E45"; quiet <- "#465F72"; aqua <- "#00786D"; gold <- "#B74A1E"
+  purple <- "#6840A1"; rule <- "#D9E2EA"
+  txt <- function(x,y,s,size=3.8,col=ink,face="plain",h=0) {
+    annotate("text", x=x, y=y, label=s, colour=col, fontface=face, size=size, hjust=h)
+  }
+  line <- function(x,x2,y,col=rule,w=0.35)
+    annotate("segment",x=x,xend=x2,y=y,yend=y,colour=col,linewidth=w)
+  title <- "Counterparty flows"
+  if (nzchar(period)) title <- paste(title, period, sep = "   /   ")
+  p <- ggplot() + theme_void() +
+    theme(plot.background=element_rect(fill="white", colour=NA),
+          plot.margin=margin(4,4,4,4)) +
+    coord_cartesian(xlim=c(0,100), ylim=c(0,100), expand=FALSE) +
+    txt(2,96.5,title,7.4,ink,"bold") +
+    txt(98,96.5,"Purple dot = activity in both directions",4.1,purple,"bold",1) +
+    line(2,98,93.1) +
+    txt(2,90,"RECEIVED  /  BDT",3.5,aqua,"bold") +
+    txt(27,90,"SENT  /  BDT",3.5,gold,"bold") +
+    txt(52,90,"NET RECEIVED  /  BDT",3.5,quiet,"bold") +
+    txt(77,90,"TWO-WAY IDENTIFIERS",3.5,purple,"bold") +
+    txt(2,85.5,money(ti),6.3,aqua,"bold") +
+    txt(27,85.5,money(to),6.3,gold,"bold") +
+    txt(52,85.5,money(ti-to),6.3,ink,"bold") +
+    txt(77,85.5,paste(money(sum(tab$two_way)), "of", money(nrow(tab))),6.3,purple,"bold") +
+    line(2,98,82) +
+    annotate("rect", xmin=43.6,xmax=56.4,ymin=35.8,ymax=54.2,fill=ink) +
+    txt(50,49.6,"ANALYSED WALLET",3.1,"#C8DDE8","bold",0.5) +
+    txt(50,45,as.character(wallet),min(4.5,70/max(1,nchar(as.character(wallet)))),"white","bold",0.5) +
+    txt(50,40.7,paste(money(ni+no),"records"),3.5,"white","plain",0.5) +
+    scale_linewidth_continuous(range=c(0.4,2.2),guide="none")
+  tip <- grid::arrow(length=grid::unit(0.095,"inches"),type="closed")
+  for (j in 1:2) {
+    incoming <- j == 1
+    d <- if (incoming) left else right
+    colour <- if (incoming) aqua else gold
+    start <- if (incoming) 2 else 64.8
+    end <- start + 33.2
+    heading <- if (incoming) "Senders" else "Recipients"
+    p <- p + txt(start,78.4,paste0(heading,"  /  ",money(totals$known_ids[j])," known IDs"),4.6,colour,"bold") +
+      txt(end,78.4,paste0("Top 3   ",pct(totals$top3_share[j])),4.1,colour,"bold",1) +
+      txt(start+1.2,73.6,"Number",3.6,quiet,"bold") +
+      txt(start+15.4,73.6,"Count",3.6,quiet,"bold",1) +
+      txt(start+26.2,73.6,"BDT",3.6,quiet,"bold",1) +
+      txt(end,73.6,"Share",3.6,quiet,"bold",1) +
+      line(start,end,71.5,colour,0.55) +
+      line(start,end,18.5) +
+      txt(start,16,paste0("Shown   ",nrow(d)," of ",money(totals$known_ids[j])),3.8,quiet,"bold") +
+      txt(end,16,paste(pct(totals$shown_share[j]),"of",if (incoming) "receipts" else "payments"),3.8,colour,"bold",1)
+    if (!nrow(d)) {
+      p <- p + txt(start+16.6,45,"No identified counterparties",4,quiet,"plain",0.5)
+      next
+    }
+    if (incoming) {
+      p <- p + geom_segment(data=d, aes(x=35.8,y=y,xend=43.45,yend=port,linewidth=value),
+                            colour=colour,alpha=0.85,arrow=tip)
+    } else {
+      p <- p + geom_segment(data=d, aes(x=56.4,y=port,xend=64.15,yend=y,linewidth=value),
+                            colour=colour,alpha=0.85,arrow=tip)
+    }
+    for (i in seq_len(nrow(d))) {
+      yy <- d$y[i]
+      if (i %% 2 == 1)
+        p <- p + annotate("rect",xmin=start-0.3,xmax=end+0.3,ymin=yy-2.52,ymax=yy+2.52,fill="#F2F6F9")
+      if (d$both[i]) p <- p + annotate("point",x=start+0.42,y=yy,colour=purple,size=2.5)
+      p <- p +
+        txt(start+1.2,yy,d$id[i],min(3.9,55/max(1,nchar(d$id[i]))),ink,"bold") +
+        txt(start+15.4,yy,money(d$count[i]),3.8,ink,"plain",1) +
+        txt(start+26.2,yy,money(d$value[i]),min(3.9,58/nchar(money(d$value[i]))),ink,"bold",1) +
+        txt(end,yy,pct(d$share[i]),3.8,colour,"bold",1)
+    }
+  }
+  note <- if (missing_n > 0) {
+    paste0("Unidentified counterparties account for ",money(missing_n)," records (BDT ",money(missing_bdt),"). Their values stay in the totals and are excluded from the rankings.")
+  } else {
+    "A purple dot uses the full statement, including reverse activity outside the displayed rows. Two-way activity alone does not establish a return of funds."
+  }
+  p <- p + line(2,98,12.8) +
+    txt(2,10,"Share uses all principal in that direction. Count is the number of transaction records. Amounts are rounded to whole BDT. Thicker arrows show larger totals.",3.55,quiet) +
+    txt(2,6.5,note,3.55,quiet) +
+    txt(2,3,"Only direct transfers in the supplied data are shown. Net received equals receipts less payments. It is not the closing balance.",3.55,quiet)
+  list(plot=p, details=tab, totals=totals)
 }
 
-show_step(
-  p19,
-  network_edges |>
-    dplyr::select(counterparty_code, direction, records, principal_bdt, transaction_share),
-  "19_counterparty_network", width = 16, height = 12
-)
+# Optional period label, e.g. period = "01 Jan to 31 Mar 2026".
+insights_19b <- counterparty_insights(flows, case_alias, period = "")
+review_19b <- insights_19b$details
+totals_19b <- insights_19b$totals
+two_way_19b <- review_19b |> filter(two_way) |> arrange(desc(gross_bdt))
+p19b <- insights_19b$plot
+print(totals_19b, width = Inf)
+print(head(two_way_19b, 10), width = Inf)
+show_step(p19b, review_19b, "19B_counterparty_insights", width = 16, height = 10.5)
+
+# Optional RStudio review commands
+# View(two_way_19b)   # Counterparties that sent and received funds
+# View(review_19b)    # All identified counterparties, ranked by gross amount
+# View(totals_19b)    # Direction totals, coverage and unidentified amounts
 
 
 
