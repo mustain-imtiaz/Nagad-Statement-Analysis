@@ -17,7 +17,8 @@
 #
 # Quick start
 # 1. Open this file in RStudio.
-# 2. Run sections 00-04 to install packages, choose a workbook, and prepare the data.
+# 2. Run Section 00 once to initialize progress helpers, then run sections 00-04
+#    to install packages, choose a workbook, and prepare the data.
 # 3. Run sections 05-19D individually, or run section 20 to export the PDF report.
 # 4. Section 17 requires section 08.
 # 5. To run all executable sections: source(file.choose(), encoding = "UTF-8").
@@ -38,6 +39,328 @@
 #   intent, income, betting activity, automation, or guilt.
 
 # 00. Install and load packages ----
+
+# Progress monitoring settings
+show_progress <- TRUE
+show_eta <- TRUE
+show_processing_speed <- TRUE
+progress_refresh_seconds <- 1
+save_execution_summary <- TRUE
+
+.execution_monitor_env <- new.env(parent = emptyenv())
+.execution_monitor_env$registry <- list()
+.execution_monitor_env$current_section <- NULL
+.execution_monitor_env$overall_total <- 28L
+.execution_monitor_env$overall_completed <- 0L
+.execution_monitor_env$completed_sections <- character()
+.execution_monitor_env$overall_started <- Sys.time()
+.execution_monitor_env$progress_pb <- NULL
+.execution_monitor_env$overall_current_section <- "None"
+.execution_monitor_env$overall_current_title <- ""
+
+format_duration <- function(seconds) {
+  if (length(seconds) != 1L || is.na(seconds) || !is.finite(seconds) ||
+      seconds < 0) return("Calculating...")
+  total_seconds <- floor(seconds)
+  hours <- total_seconds %/% 3600L
+  minutes <- (total_seconds %% 3600L) %/% 60L
+  seconds_part <- total_seconds %% 60L
+  sprintf("%02d:%02d:%02d", hours, minutes, seconds_part)
+}
+
+.format_count <- function(x) {
+  if (length(x) != 1L || is.na(x)) return("NA")
+  format(as.integer(x), big.mark = ",", scientific = FALSE, trim = TRUE)
+}
+
+.infer_record_total <- function() {
+  if (exists("flows", inherits = TRUE)) {
+    value <- tryCatch(nrow(get("flows", inherits = TRUE)), error = function(e) NA_integer_)
+    if (is.finite(value) && value >= 0) return(as.integer(value))
+  }
+  if (exists("tx", inherits = TRUE)) {
+    value <- tryCatch(nrow(get("tx", inherits = TRUE)), error = function(e) NA_integer_)
+    if (is.finite(value) && value >= 0) return(as.integer(value))
+  }
+  if (exists("ledger", inherits = TRUE)) {
+    value <- tryCatch(nrow(get("ledger", inherits = TRUE)), error = function(e) NA_integer_)
+    if (is.finite(value) && value >= 0) return(as.integer(value))
+  }
+  NA_integer_
+}
+
+.print_overall_progress <- function() {
+  if (!isTRUE(show_progress)) return(invisible(NULL))
+  completed <- .execution_monitor_env$overall_completed
+  total <- .execution_monitor_env$overall_total
+  pct <- if (total > 0) 100 * completed / total else 0
+  elapsed <- as.numeric(difftime(Sys.time(),
+                                 .execution_monitor_env$overall_started,
+                                 units = "secs"))
+  remaining_text <- "Calculating..."
+  if (completed >= 3L && completed < total) {
+    average_section_time <- elapsed / completed
+    remaining_seconds <- average_section_time * (total - completed)
+    remaining_text <- format_duration(remaining_seconds)
+  }
+  cat(sprintf("\r[OVERALL] %d/%d sections (%.1f%%) | elapsed %s",
+              completed, total, pct, format_duration(elapsed)))
+  if (completed >= 3L && completed < total) {
+    cat(sprintf(" | remaining~%s", remaining_text))
+  }
+  if (nzchar(.execution_monitor_env$overall_current_title)) {
+    cat(sprintf(" | current: %s - %s",
+                .execution_monitor_env$overall_current_section,
+                .execution_monitor_env$overall_current_title))
+  }
+  flush.console()
+}
+
+start_section <- function(section_number, section_title,
+                          total_records = NULL, stage = "Started",
+                          subsection = FALSE) {
+  if (is.null(total_records) || is.na(total_records)) {
+    total_records <- .infer_record_total()
+  }
+  started <- Sys.time()
+  pb <- NULL
+  if (isTRUE(show_progress) && is.finite(total_records) && total_records > 0) {
+    pb <- txtProgressBar(min = 0, max = total_records, style = 3,
+                         label = paste0(section_number, ": ", stage))
+  }
+  ctx <- new.env(parent = emptyenv())
+  ctx$number <- as.character(section_number)
+  ctx$title <- as.character(section_title)
+  ctx$started <- started
+  ctx$start_proc <- proc.time()[["elapsed"]]
+  ctx$total_records <- as.integer(total_records)
+  ctx$processed_records <- 0L
+  ctx$stage <- stage
+  ctx$status <- "RUNNING"
+  ctx$subsection <- isTRUE(subsection)
+  ctx$progress_bar <- pb
+  ctx$last_refresh <- -Inf
+  ctx$error <- NA_character_
+  ctx$end_time <- NA
+  ctx$elapsed_seconds <- NA_real_
+
+  .execution_monitor_env$registry[[length(.execution_monitor_env$registry) + 1L]] <- ctx
+  .execution_monitor_env$current_section <- ctx
+  .execution_monitor_env$overall_current_section <- ctx$number
+  .execution_monitor_env$overall_current_title <- ctx$title
+  if (isTRUE(show_progress)) {
+    cat("\n====================================================\n")
+    cat(sprintf("SECTION %s | %s\n", ctx$number, toupper(ctx$title)))
+    cat("====================================================\n")
+    cat(sprintf("Status       : RUNNING\nStage        : %s\n",
+                ctx$stage))
+    cat(sprintf("Progress     : 0%%\nProcessed    : 0 / %s\n",
+                if (is.finite(ctx$total_records))
+                  .format_count(ctx$total_records) else "N/A"))
+    cat(sprintf("Elapsed      : %s\nRemaining    : Calculating...\n",
+                format_duration(0)))
+    cat("====================================================\n")
+    .print_overall_progress()
+    flush.console()
+  }
+  ctx
+}
+
+update_progress <- function(ctx = NULL, processed_records = NULL,
+                            total_records = NULL, stage = NULL,
+                            estimated = FALSE, force = FALSE) {
+  if (is.null(ctx)) ctx <- .execution_monitor_env$current_section
+  if (is.null(ctx)) return(invisible(NULL))
+  now <- proc.time()[["elapsed"]]
+  if (!isTRUE(force) &&
+      now - ctx$last_refresh < progress_refresh_seconds) return(invisible(NULL))
+  ctx$last_refresh <- now
+  if (!is.null(processed_records)) {
+    ctx$processed_records <- max(0L, as.integer(processed_records))
+  }
+  if (!is.null(total_records) && is.finite(total_records)) {
+    ctx$total_records <- as.integer(total_records)
+  }
+  if (!is.null(stage)) ctx$stage <- stage
+  elapsed <- as.numeric(difftime(Sys.time(), ctx$started, units = "secs"))
+  ctx$elapsed_seconds <- elapsed
+  total <- ctx$total_records
+  processed <- ctx$processed_records
+  percentage <- if (is.finite(total) && total > 0) {
+    min(100, 100 * processed / total)
+  } else NA_real_
+  speed <- if (elapsed > 0 && processed > 0) processed / elapsed else NA_real_
+  remaining <- if (is.finite(percentage) && is.finite(speed) && speed > 0 &&
+                   total > processed) (total - processed) / speed else NA_real_
+  finish_time <- if (is.finite(remaining)) Sys.time() + remaining else NA
+
+  if (!is.null(ctx$progress_bar) && is.finite(processed) &&
+      is.finite(total) && total > 0) {
+    setTxtProgressBar(ctx$progress_bar, min(processed, total))
+  }
+  if (!isTRUE(show_progress)) return(invisible(NULL))
+  pct_text <- if (is.finite(percentage)) sprintf("%.1f%%", percentage) else "Calculating..."
+  processed_text <- if (is.finite(processed)) .format_count(processed) else "0"
+  total_text <- if (is.finite(total)) .format_count(total) else "N/A"
+  eta_text <- if (show_eta && is.finite(remaining)) format_duration(remaining) else "Calculating..."
+  finish_text <- if (show_eta && is.finite(remaining)) format(finish_time, "%H:%M:%S") else "Calculating..."
+  speed_text <- if (show_processing_speed && is.finite(speed))
+    paste0(format(speed, big.mark = ",", digits = 1, nsmall = 1), " records/sec")
+  else "N/A"
+  prefix <- if (isTRUE(estimated)) "Estimated " else ""
+  cat(sprintf("\r%sStage: %s | %sProgress: %s | Processed: %s / %s | Elapsed: %s | Remaining: %s | Finish: %s | Speed: %s",
+              prefix, ctx$stage, "", pct_text, processed_text, total_text,
+              format_duration(elapsed), eta_text, finish_text, speed_text))
+  flush.console()
+  invisible(NULL)
+}
+
+finish_section <- function(ctx = NULL, status = "COMPLETED",
+                           records_processed = NULL, error_message = NA_character_) {
+  if (is.null(ctx)) ctx <- .execution_monitor_env$current_section
+  if (is.null(ctx)) return(invisible(NULL))
+  if (!is.null(records_processed) && is.finite(records_processed)) {
+    ctx$processed_records <- max(0L, as.integer(records_processed))
+  } else if (is.finite(ctx$total_records)) {
+    ctx$processed_records <- ctx$total_records
+  }
+  ctx$status <- status
+  ctx$error <- if (is.na(error_message)) NA_character_ else as.character(error_message)
+  ctx$end_time <- Sys.time()
+  ctx$elapsed_seconds <- as.numeric(difftime(ctx$end_time, ctx$started,
+                                             units = "secs"))
+  if (!is.null(ctx$progress_bar)) {
+    if (is.finite(ctx$total_records) && ctx$total_records > 0) {
+      setTxtProgressBar(ctx$progress_bar, ctx$total_records)
+    }
+    close(ctx$progress_bar)
+  }
+  if (isTRUE(show_progress)) {
+    cat("\n")
+    if (identical(status, "COMPLETED")) {
+      cat(sprintf("[COMPLETED] Section %s - %s\n", ctx$number, ctx$title))
+    } else {
+      cat(sprintf("[%s] Section %s - %s\n", status, ctx$number, ctx$title))
+      if (!is.na(ctx$error)) cat("Error:", ctx$error, "\n")
+    }
+    cat(sprintf("Progress          : 100%%\nExecution Time    : %s\n",
+                format_duration(ctx$elapsed_seconds)))
+    cat(sprintf("Records Processed : %s\nCompletion Time   : %s\n",
+                if (is.finite(ctx$processed_records))
+                  .format_count(ctx$processed_records) else "N/A",
+                format(ctx$end_time, "%H:%M:%S")))
+  }
+  if (!ctx$subsection && identical(status, "COMPLETED")) {
+    section_key <- paste0(ctx$number, "|", ctx$title)
+    if (!section_key %in% .execution_monitor_env$completed_sections) {
+      .execution_monitor_env$completed_sections <- c(
+        .execution_monitor_env$completed_sections, section_key)
+      .execution_monitor_env$overall_completed <-
+        min(.execution_monitor_env$overall_total,
+            length(.execution_monitor_env$completed_sections))
+    }
+  }
+  .execution_monitor_env$current_section <- NULL
+  .execution_monitor_env$overall_current_section <- "None"
+  .execution_monitor_env$overall_current_title <- ""
+  .print_overall_progress()
+  invisible(ctx)
+}
+
+fail_section <- function(ctx = NULL, error_object = NULL) {
+  if (is.null(ctx)) ctx <- .execution_monitor_env$current_section
+  message_text <- if (is.null(error_object)) "Unknown error" else
+    conditionMessage(error_object)
+  finish_section(ctx, "FAILED", error_message = message_text)
+  invisible(ctx)
+}
+
+skip_section <- function(ctx = NULL, reason = "Skipped") {
+  if (is.null(ctx)) ctx <- .execution_monitor_env$current_section
+  if (is.null(ctx)) return(invisible(NULL))
+  finish_section(ctx, "SKIPPED", error_message = reason)
+  invisible(ctx)
+}
+
+run_section <- function(section_number, section_title, code,
+                        total_records = NULL, subsection = FALSE) {
+  ctx <- start_section(section_number, section_title, total_records,
+                       subsection = subsection)
+  result <- tryCatch({
+    update_progress(ctx, processed_records = 0,
+                    stage = "Preparing input data", estimated = TRUE, force = TRUE)
+    value <- eval.parent(substitute(code))
+    if (is.finite(ctx$total_records) && ctx$total_records > 0) {
+      update_progress(ctx,
+                      processed_records = floor(ctx$total_records * 0.90),
+                      stage = "Finalizing outputs and exports",
+                      estimated = TRUE, force = TRUE)
+    } else {
+      update_progress(ctx, stage = "Finalizing outputs and exports",
+                      estimated = TRUE, force = TRUE)
+    }
+    finish_section(ctx, "COMPLETED")
+    value
+  }, error = function(e) {
+    fail_section(ctx, e)
+    stop(e)
+  })
+  invisible(result)
+}
+
+print_execution_summary <- function() {
+  entries <- .execution_monitor_env$registry
+  if (!length(entries)) {
+    message("No execution timing entries were recorded.")
+    return(invisible(NULL))
+  }
+  rows <- lapply(entries, function(ctx) {
+    data.frame(
+      Section_Number = ctx$number,
+      Section_Name = ctx$title,
+      Start_Time = format(ctx$started, "%Y-%m-%d %H:%M:%S"),
+      End_Time = if (inherits(ctx$end_time, "POSIXt")) format(ctx$end_time,
+                                                              "%Y-%m-%d %H:%M:%S") else NA_character_,
+      Execution_Time_Seconds = if (is.finite(ctx$elapsed_seconds))
+        ctx$elapsed_seconds else NA_real_,
+      Execution_Time_HHMMSS = format_duration(ctx$elapsed_seconds),
+      Records_Processed = if (is.finite(ctx$processed_records))
+        ctx$processed_records else NA_integer_,
+      Execution_Status = ctx$status,
+      stringsAsFactors = FALSE)
+  })
+  summary_table <- do.call(rbind, rows)
+  summary_table$Subsection <- vapply(entries,
+                                     function(ctx) isTRUE(ctx$subsection),
+                                     logical(1))
+  total_time <- sum(summary_table$Execution_Time_Seconds[
+    !summary_table$Subsection & is.finite(summary_table$Execution_Time_Seconds)])
+  summary_table$Percentage_of_Total_Recorded_Time <- rep(NA_real_, nrow(summary_table))
+  top_level_rows <- !summary_table$Subsection
+  if (total_time > 0) {
+    summary_table$Percentage_of_Total_Recorded_Time[top_level_rows] <-
+      summary_table$Execution_Time_Seconds[top_level_rows] / total_time * 100
+  }
+  top_level <- summary_table[!summary_table$Subsection, , drop = FALSE]
+  top_level <- top_level[order(-top_level$Execution_Time_Seconds), , drop = FALSE]
+  cat("\n========== EXECUTION TIME SUMMARY ==========\n")
+  print(summary_table[, setdiff(names(summary_table), "Subsection")],
+        row.names = FALSE)
+  cat("\nFive slowest top-level sections:\n")
+  print(head(top_level[, c("Section_Number", "Section_Name",
+                           "Execution_Time_HHMMSS",
+                           "Execution_Status")], 5), row.names = FALSE)
+
+  if (isTRUE(save_execution_summary) && exists("output_dir") &&
+      nzchar(output_dir) && dir.exists(output_dir)) {
+    utils::write.csv(summary_table[, setdiff(names(summary_table), "Subsection")],
+                     file.path(output_dir, "Execution_Time_Summary.csv"),
+                     row.names = FALSE)
+  }
+  invisible(summary_table)
+}
+
+run_section("00", "Install and load packages", {
 
 
 
@@ -67,7 +390,10 @@ if (packageVersion("dplyr") < "1.0.0") {
 
 
 
+}, subsection = FALSE)
+
 # 01. Choose a workbook and classroom settings ----
+run_section("01", "Choose a workbook and classroom settings", {
 # Choose the new file in RStudio; the package installation is reusable.
 
 
@@ -662,7 +988,10 @@ require_prepared <- function() {
 
 
 
+}, subsection = FALSE)
+
 # 02. Detect the worksheet/header and prepare the fields ----
+run_section("02", "Detect the worksheet/header and prepare the fields", {
 
 
 
@@ -773,7 +1102,10 @@ message("Nagad header detected at Excel row ", header_row, ". Run sections 03 an
 
 
 
+}, subsection = FALSE)
+
 # 03. Graph the data-quality checks ----
+run_section("03", "Graph the data-quality checks", {
 
 
 
@@ -812,7 +1144,10 @@ p03 <- safe_plot(ggplot(quality, aes(x = reorder(check, records), y = records)) 
     x = NULL, y = "Source records"), "03_data_quality")
 show_step(p03, quality, "03_data_quality")
 
+}, subsection = FALSE)
+
 # 04. Identify the subject wallet and classify directions ----
+run_section("04", "Identify the subject wallet and classify directions", {
 # Do NOT infer debit/credit only from the transaction-type label.
 # Prefer a locally entered wallet, then one account number in the heading.
 # Without either, require one phone-style endpoint in at least 95% of records.
@@ -895,7 +1230,10 @@ show_step(p04, direction_check, "04_direction_check")
 
 
 
+}, subsection = FALSE)
+
 # 05. Compare incoming and outgoing principal ----
+run_section("05", "Compare incoming and outgoing principal", {
 
 
 
@@ -923,7 +1261,10 @@ show_step(p05, overview, "05_principal_by_direction")
 
 
 
+}, subsection = FALSE)
+
 # 06. Compare transaction types ----
+run_section("06", "Compare transaction types", {
 
 
 
@@ -947,7 +1288,10 @@ show_step(p06, type_mix, "06_transaction_types")
 
 
 
+}, subsection = FALSE)
+
 # 07. Plot monthly incoming and outgoing principal ----
+run_section("07", "Plot monthly incoming and outgoing principal", {
 
 
 
@@ -986,7 +1330,10 @@ show_step(p07, monthly, "07_monthly_flows")
 
 
 
+}, subsection = FALSE)
+
 # 08. Plot daily incoming and outgoing principal ----
+run_section("08", "Plot daily incoming and outgoing principal", {
 
 
 
@@ -1019,7 +1366,10 @@ show_step(p08, daily, "08_daily_flows")
 
 
 
+}, subsection = FALSE)
+
 # 09. Examine the distribution of payment sizes ----
+run_section("09", "Examine the distribution of payment sizes", {
 
 
 
@@ -1056,7 +1406,10 @@ show_step(p09, size_summary, "09_amount_distribution")
 
 
 
+}, subsection = FALSE)
+
 # 10. Identify the largest incoming counterparties ----
+run_section("10", "Identify the largest incoming counterparties", {
 
 
 
@@ -1089,7 +1442,10 @@ show_step(p10, top_incoming, "10_top_incoming_counterparties")
 
 
 
+}, subsection = FALSE)
+
 # 11. Identify the largest outgoing counterparties ----
+run_section("11", "Identify the largest outgoing counterparties", {
 
 
 
@@ -1120,7 +1476,10 @@ show_step(p11, top_outgoing, "11_top_outgoing_counterparties")
 
 
 
+}, subsection = FALSE)
+
 # 12. Screen for repeated small incoming payments ----
+run_section("12", "Screen for repeated small incoming payments", {
 
 
 
@@ -1157,7 +1516,10 @@ show_step(p12, small_repeat, "12_small_repeated_receipts")
 
 
 
+}, subsection = FALSE)
+
 # 13. Make a weekday-by-hour activity heatmap ----
+run_section("13", "Make a weekday-by-hour activity heatmap", {
 
 
 
@@ -1193,7 +1555,10 @@ show_step(p13, hourly, "13_weekday_hour_heatmap")
 
 
 
+}, subsection = FALSE)
+
 # 14. Plot the balances recorded in the source ----
+run_section("14", "Plot the balances recorded in the source", {
 
 
 
@@ -1220,7 +1585,10 @@ show_step(p14, balance_points, "14_recorded_balances")
 
 
 
+}, subsection = FALSE)
+
 # 15. Compare round and other positive payment amounts ----
+run_section("15", "Compare round and other positive payment amounts", {
 
 
 
@@ -1315,7 +1683,10 @@ if (isTRUE(save_outputs) && isTRUE(export_excel)) {
 
 
 
+}, subsection = FALSE)
+
 # 16. Locate large-value records ----
+run_section("16", "Locate large-value records", {
 
 
 
@@ -1347,7 +1718,10 @@ show_step(p16, large_records, "16_large_value_records")
 
 
 
+}, subsection = FALSE)
+
 # 17. Compare same-day incoming and outgoing totals ----
+run_section("17", "Compare same-day incoming and outgoing totals", {
 
 
 
@@ -1399,7 +1773,10 @@ show_step(p17, similar_days, "17_similar_daily_flows")
 
 
 
+}, subsection = FALSE)
+
 # 18. Find receipts followed quickly by an outgoing payment ----
+run_section("18", "Find receipts followed quickly by an outgoing payment", {
 
 
 
@@ -1436,7 +1813,10 @@ show_step(p18, rapid_pairs, "18_rapid_next_outgoing_records")
 
 
 
+}, subsection = FALSE)
+
 # 19B. Counterparty concentration and two-way activity -----------------------
+run_section("19B", "Counterparty concentration and two-way activity", {
 # Run after the original preparation step. Does not replace Section 19.
 # Assumes one record per transaction, positive principal amounts in BDT,
 # and identifiers stored as text so that leading zeros are preserved.
@@ -1610,7 +1990,10 @@ show_step(p19b, review_19b, "19B_counterparty_insights", width = 16, height = 10
 
 
 
+}, subsection = FALSE)
+
 # 19A. Monthly amounts by channel for the two most frequent denominations ----
+run_section("19A", "Monthly amounts by channel for the two most frequent denominations", {
 
 
 
@@ -1679,7 +2062,10 @@ show_step(p19a, channel_monthly |> select(-any_of("label_vjust")), "19A_apps_uss
 
 
 
+}, subsection = FALSE)
+
 # 19B. Date and time of the two most frequent incoming denominations ----
+run_section("19B", "Date and time of the two most frequent incoming denominations", {
 
 
 
@@ -1719,7 +2105,10 @@ show_step(p19b, entries, "19B_top_two_date_time", width = 16, height = 9)
 
 
 
+}, subsection = FALSE)
+
 # 19C. Which night and hour are busiest? (00:00-06:00) ----
+run_section("19C", "Which night and hour are busiest? (00:00-06:00)", {
 
 
 
@@ -1788,7 +2177,10 @@ show_step(p19c, night_table |> select(direction, weekday, hour_bin, records, cov
 
 
 
+}, subsection = FALSE)
+
 # 19D. Minutes with two or more transactions: Excel report and charts ----
+run_section("19D", "Minutes with two or more transactions: Excel report and charts", {
 
 
 # 19D.1 Prepare busy-minute data only ----
@@ -2091,7 +2483,10 @@ if (!is.null(busy_workbook) && length(busy19d$chart_files)) {
 
 
 
+}, subsection = FALSE)
+
 # 19E. Outgoing burst minutes: minimum two mobile outgoing transactions ----
+run_section("19E", "Outgoing burst minutes: minimum two mobile outgoing transactions", {
 
 
 
@@ -2393,7 +2788,10 @@ message("19E ready: ", nrow(outgoing_windows),
   outgoing_min_per_minute, " mobile outgoing transactions.")
 
 
+}, subsection = FALSE)
+
 # 19F. Burst-minute month and hour map ----
+run_section("19F", "Burst-minute month and hour map", {
 
 
 
@@ -2580,7 +2978,10 @@ if (isTRUE(save_outputs) && isTRUE(export_excel)) {
 }
 
 
+}, subsection = FALSE)
+
 # 20. Rapid Fund Movement Analysis (RFMA) ----------------------------------
+run_section("20", "Rapid Fund Movement Analysis (RFMA)", {
 
 rfma_windows_seconds <- c(60, 300, 1800, 3600)
 rfma_window_labels <- c("60 seconds", "5 minutes", "30 minutes", "60 minutes")
@@ -2609,23 +3010,12 @@ rfma_subsection_time <- function(label, expr) {
 }
 
 rfma_progress_bar <- function(total, label) {
-  if (total < 1) return(NULL)
-  txtProgressBar(min = 0, max = total, style = 3,
-                 label = paste0(label, ": "))
+  invisible(NULL)
 }
 
 rfma_progress_update <- function(pb, processed, total, started, label) {
-  if (is.null(pb)) return(invisible(NULL))
-  setTxtProgressBar(pb, processed)
-  elapsed <- proc.time()[["elapsed"]] - started
-  pct <- 100 * processed / total
-  remaining <- if (processed > 0) elapsed * (total - processed) / processed else NA_real_
-  cat(sprintf("\r%s: %s/%s (%.1f%%) elapsed=%s remaining~%s",
-              label, format(processed, big.mark = ","),
-              format(total, big.mark = ","), pct,
-              sprintf("%.1fs", elapsed),
-              if (is.na(remaining)) "calculating" else sprintf("%.1fs", remaining)))
-  flush.console()
+  update_progress(processed_records = processed, total_records = total,
+                  stage = label, estimated = FALSE)
 }
 
 rfma_benchmark_result <- rfma_subsection_time("10,000-transaction benchmark", {
@@ -3016,7 +3406,10 @@ message("19F ready: ", nrow(burst_map_windows),
   burst_map_min_transactions, " transactions.")
 
 
+}, subsection = FALSE)
+
 # 20. Optional: combine the graphs already demonstrated into a PDF ----
+run_section("20", "Optional: combine the graphs already demonstrated into a PDF", {
 
 
 
@@ -3054,3 +3447,9 @@ message("Analysis sections completed. Review data-quality, excluded-record and c
 # differ from gross source-row totals because auxiliary/ambiguous rows are excluded.
 # Endpoint links, speed, night activity and amounts are descriptive indicators.
 # They do not by themselves establish betting, automation or individual participation.
+}, subsection = FALSE)
+
+
+# Overall execution summary
+print_execution_summary()
+
