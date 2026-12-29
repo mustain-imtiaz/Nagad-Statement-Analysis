@@ -1,3 +1,11 @@
+# ====================================================
+# Author: Md Mustain Imtiaz
+# GitHub: https://github.com/mustain-imtiaz
+# Website: https://www.mustainimtiaz.com
+# Copyright (c) 2026 Md Mustain Imtiaz
+# Version: 1.0.0
+# ====================================================
+
 # NAGAD STATEMENT ANALYSIS
 # Revision: 2026-12-26
 #
