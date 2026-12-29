@@ -42,7 +42,7 @@ if (getRversion() < "4.1.0") {
 }
 
 packages <- c("readxl", "dplyr", "tidyr", "ggplot2",
-              "lubridate", "stringr", "scales", "openxlsx")
+              "lubridate", "stringr", "scales", "openxlsx", "data.table")
 missing_packages <- packages[
   !vapply(packages, requireNamespace, quietly = TRUE, FUN.VALUE = logical(1))
 ]
@@ -2570,6 +2570,438 @@ if (isTRUE(save_outputs) && isTRUE(export_excel)) {
   }, error = function(e) message(
     "Burst month-hour Excel export failed: ", conditionMessage(e)))
 }
+
+
+# 20. Rapid Fund Movement Analysis (RFMA) ----------------------------------
+
+rfma_windows_seconds <- c(60, 300, 1800, 3600)
+rfma_window_labels <- c("60 seconds", "5 minutes", "30 minutes", "60 minutes")
+rfma_rapid_window_seconds <- 300
+rfma_opening_balance_bdt <- 0
+rfma_opening_timestamp <- if (exists("ledger") && nrow(ledger) > 0 &&
+                              any(!is.na(ledger$date_time))) {
+  min(ledger$date_time[!is.na(ledger$date_time)]) - lubridate::seconds(1)
+} else NA
+
+rfma_require_time <- function() {
+  if (!exists("flows") || nrow(flows) == 0) stop("RFMA requires a non-empty prepared flows dataset.")
+  required <- c("direction", "date_time", "amount", "source_row", "counterparty_code")
+  missing <- setdiff(required, names(flows))
+  if (length(missing)) stop("RFMA missing required columns: ", paste(missing, collapse = ", "))
+}
+
+rfma_require_time()
+rfma_subsection_time <- function(label, expr) {
+  started <- proc.time()[["elapsed"]]
+  message("RFMA - ", label, " started.")
+  value <- eval.parent(substitute(expr))
+  elapsed <- proc.time()[["elapsed"]] - started
+  message("RFMA - ", label, " completed in ", sprintf("%.3f", elapsed), " seconds.")
+  value
+}
+
+rfma_progress_bar <- function(total, label) {
+  if (total < 1) return(NULL)
+  txtProgressBar(min = 0, max = total, style = 3,
+                 label = paste0(label, ": "))
+}
+
+rfma_progress_update <- function(pb, processed, total, started, label) {
+  if (is.null(pb)) return(invisible(NULL))
+  setTxtProgressBar(pb, processed)
+  elapsed <- proc.time()[["elapsed"]] - started
+  pct <- 100 * processed / total
+  remaining <- if (processed > 0) elapsed * (total - processed) / processed else NA_real_
+  cat(sprintf("\r%s: %s/%s (%.1f%%) elapsed=%s remaining~%s",
+              label, format(processed, big.mark = ","),
+              format(total, big.mark = ","), pct,
+              sprintf("%.1fs", elapsed),
+              if (is.na(remaining)) "calculating" else sprintf("%.1fs", remaining)))
+  flush.console()
+}
+
+rfma_benchmark_result <- rfma_subsection_time("10,000-transaction benchmark", {
+  n <- 5000L
+  benchmark_dt <- data.table(
+    direction = rep(c("Incoming", "Outgoing"), each = n),
+    date_time = as.POSIXct("2026-01-01", tz = case_tz) +
+      (0:(2L * n - 1L)),
+    amount = rep(100, 2L * n),
+    source_row = seq_len(2L * n),
+    record_ref = paste0("TEST", seq_len(2L * n)),
+    counterparty_code = rep(c("S0001", "R0001"), 2L * n))
+  benchmark_started <- proc.time()[["elapsed"]]
+  benchmark_dt <- benchmark_dt[
+    order(date_time, source_row)]
+  benchmark_rem <- rep(0, n + n + 1L)
+  benchmark_sender <- character(n + n + 1L)
+  benchmark_tid <- character(n + n + 1L)
+  benchmark_head <- 1L
+  benchmark_tail <- 0L
+  benchmark_allocated <- 0
+  for (i in seq_len(nrow(benchmark_dt))) {
+    r <- benchmark_dt[i]
+    if (r$direction == "Incoming") {
+      benchmark_tail <- benchmark_tail + 1L
+      benchmark_rem[benchmark_tail] <- r$amount
+      benchmark_sender[benchmark_tail] <- r$counterparty_code
+      benchmark_tid[benchmark_tail] <- r$record_ref
+    } else {
+      benchmark_need <- r$amount
+      while (benchmark_need > 1e-10 && benchmark_head <= benchmark_tail) {
+        benchmark_take <- min(benchmark_need, benchmark_rem[benchmark_head])
+        benchmark_need <- benchmark_need - benchmark_take
+        benchmark_rem[benchmark_head] <- benchmark_rem[benchmark_head] - benchmark_take
+        benchmark_allocated <- benchmark_allocated + benchmark_take
+        if (benchmark_rem[benchmark_head] <= 1e-10) benchmark_head <- benchmark_head + 1L
+      }
+    }
+  }
+  benchmark_elapsed <- proc.time()[["elapsed"]] - benchmark_started
+  message("RFMA benchmark allocated BDT ", format(benchmark_allocated, big.mark = ","),
+          " in ", sprintf("%.3f", benchmark_elapsed), " seconds.")
+  benchmark_elapsed
+})
+
+rfma_matching <- rfma_subsection_time("FIFO matching", {
+  dt <- data.table::as.data.table(flows)
+  dt[, date_time := as.POSIXct(date_time, tz = case_tz)]
+  dt[, amount := as.numeric(amount)]
+  dt[, source_row := as.integer(source_row)]
+  dt[, counterparty_code := as.character(counterparty_code)]
+  if (!"record_ref" %in% names(dt)) dt[, record_ref := paste0("TX", source_row)]
+  dt[, record_ref := as.character(record_ref)]
+  dt <- dt[direction %in% c("Incoming", "Outgoing") &
+           !is.na(date_time) & is.finite(amount) & amount > 0]
+  data.table::setorderv(dt, c("date_time", "source_row"))
+
+  incoming_count <- sum(dt$direction == "Incoming")
+  lot_capacity <- incoming_count + 1L
+  lot_remaining <- numeric(lot_capacity)
+  lot_original <- numeric(lot_capacity)
+  lot_time <- numeric(lot_capacity)
+  lot_sender <- character(lot_capacity)
+  lot_id <- character(lot_capacity)
+  lot_source <- integer(lot_capacity)
+  lot_in_cohort <- logical(lot_capacity)
+
+  n <- nrow(dt)
+  head <- 1L
+  tail <- 0L
+
+  statement_end <- if (n > 0) as.numeric(max(dt$date_time)) else NA_real_
+  cohort_cutoff <- if (is.finite(statement_end)) statement_end - 3600 else NA_real_
+  eligible_opening <- is.finite(rfma_opening_balance_bdt) &&
+                      rfma_opening_balance_bdt > 0
+
+  if (eligible_opening) {
+    opening_time <- if (is.na(rfma_opening_timestamp)) {
+      if (n > 0) as.numeric(min(dt$date_time)) - 1 else statement_end - 1
+    } else as.numeric(rfma_opening_timestamp)
+    tail <- tail + 1L
+    lot_remaining[tail] <- rfma_opening_balance_bdt
+    lot_original[tail] <- rfma_opening_balance_bdt
+    lot_time[tail] <- opening_time
+    lot_sender[tail] <- "OPENING_BALANCE"
+    lot_id[tail] <- "OPENING_BALANCE"
+    lot_source[tail] <- NA_integer_
+    lot_in_cohort[tail] <- FALSE
+  }
+
+  eligible_incoming_amount <- if (n > 0) {
+    sum(dt$amount[dt$direction == "Incoming" &
+                  as.numeric(dt$date_time) <= cohort_cutoff])
+  } else 0
+  matched_fifo_total <- 0
+
+  matched_by_window <- numeric(length(rfma_windows_seconds))
+  incoming_unique <- lapply(seq_along(rfma_windows_seconds), function(z) new.env(hash = TRUE))
+  outgoing_unique <- lapply(seq_along(rfma_windows_seconds), function(z) new.env(hash = TRUE))
+  recipient_amount <- new.env(hash = TRUE)
+  recipient_count <- new.env(hash = TRUE)
+
+  pb <- rfma_progress_bar(n, "Processing FIFO transactions")
+  started <- proc.time()[["elapsed"]]
+  cat("\nFIFO processing: 0 of ", format(n, big.mark = ","), "\n", sep = "")
+
+  for (i in seq_len(n)) {
+    row <- dt[i]
+    row_time <- as.numeric(row$date_time)
+    if (row$direction == "Incoming") {
+      tail <- tail + 1L
+      lot_remaining[tail] <- row$amount
+      lot_original[tail] <- row$amount
+      lot_time[tail] <- row_time
+      lot_sender[tail] <- row$counterparty_code
+      lot_id[tail] <- row$record_ref
+      lot_source[tail] <- row$source_row
+      lot_in_cohort[tail] <- is.finite(cohort_cutoff) &&
+                            row_time <= cohort_cutoff
+    } else {
+      need <- row$amount
+      while (need > 1e-10 && head <= tail) {
+        available <- lot_remaining[head]
+        if (available <= 1e-10) {
+          head <- head + 1L
+          next
+        }
+        take <- if (need < available) need else available
+        need <- need - take
+        lot_remaining[head] <- available - take
+        matched_fifo_total <- matched_fifo_total + take
+
+        holding_seconds <- row_time - lot_time[head]
+        if (!is.finite(holding_seconds) || holding_seconds < 0) holding_seconds <- 0
+        eligible_allocation <- lot_in_cohort[head]
+
+        if (eligible_allocation) {
+          for (w in seq_along(rfma_windows_seconds)) {
+            if (holding_seconds <= rfma_windows_seconds[w]) {
+              matched_by_window[w] <- matched_by_window[w] + take
+
+              incoming_key <- lot_id[head]
+              if (!nzchar(incoming_key)) incoming_key <- as.character(lot_source[head])
+              if (!exists(incoming_key, incoming_unique[[w]], inherits = FALSE)) {
+                assign(incoming_key, TRUE, incoming_unique[[w]])
+              }
+
+              outgoing_key <- row$record_ref
+              if (!nzchar(outgoing_key)) outgoing_key <- paste0("TX", row$source_row)
+              if (!exists(outgoing_key, outgoing_unique[[w]], inherits = FALSE)) {
+                assign(outgoing_key, TRUE, outgoing_unique[[w]])
+              }
+
+              if (w == 2L) {
+                recipient_key <- row$counterparty_code
+                if (!nzchar(recipient_key)) recipient_key <- "Unresolved endpoint"
+                if (exists(recipient_key, recipient_amount, inherits = FALSE)) {
+                  recipient_amount[[recipient_key]] <- recipient_amount[[recipient_key]] + take
+                  recipient_count[[recipient_key]] <-
+                    as.integer(recipient_count[[recipient_key]] + 1L)
+                } else {
+                  assign(recipient_key, take, recipient_amount)
+                  assign(recipient_key, 1L, recipient_count)
+                }
+              }
+            }
+          }
+        }
+
+        if (lot_remaining[head] <= 1e-10) head <- head + 1L
+      }
+    }
+
+    if (i %% 1000L == 0L || i == n) {
+      rfma_progress_update(pb, i, n, started, "FIFO transactions")
+    }
+  }
+  if (!is.null(pb)) {
+    setTxtProgressBar(pb, n)
+    close(pb)
+  }
+  cat("\nFIFO matching completed: ", format(n, big.mark = ","), " transactions processed.\n", sep = "")
+
+  unmatched_incoming <- max(eligible_incoming_amount -
+                            sum(matched_by_window[length(matched_by_window)]), 0)
+  total_outgoing <- sum(dt$amount[dt$direction == "Outgoing"])
+  unmatched_outgoing <- max(total_outgoing -
+                            matched_fifo_total, 0)
+
+  reconciliation <- data.table(
+    metric = c(
+      "Eligible incoming principal",
+      "All FIFO matched principal",
+      "60-minute cohort matched principal",
+      "Unmatched incoming principal",
+      "Opening balance lot",
+      "Total outgoing principal",
+      "Unmatched outgoing principal",
+      "Double-allocation validation"),
+    amount_bdt = c(
+      eligible_incoming_amount,
+      matched_fifo_total,
+      sum(matched_by_window[length(matched_by_window)]),
+      unmatched_incoming,
+      rfma_opening_balance_bdt,
+      total_outgoing,
+      unmatched_outgoing,
+      if (sum(matched_by_window[length(matched_by_window)]) <=
+          eligible_incoming_amount) 1 else -1))
+
+  recipient_keys <- ls(recipient_amount, all.names = TRUE)
+  if (length(recipient_keys) > 0) {
+    recipient_table <- data.table(
+      recipient_account_number = recipient_keys,
+      rapid_transferred_amount_bdt = vapply(recipient_keys,
+        function(k) recipient_amount[[k]], numeric(1)),
+      distinct_outgoing_transactions = vapply(recipient_keys,
+        function(k) as.integer(recipient_count[[k]]), integer(1)))
+    setorderv(recipient_table,
+              c("rapid_transferred_amount_bdt", "recipient_account_number"),
+              order = c(-1, 1))
+  } else {
+    recipient_table <- data.table(
+      recipient_account_number = character(),
+      rapid_transferred_amount_bdt = numeric(),
+      distinct_outgoing_transactions = integer())
+  }
+
+  distinct_in <- integer(length(rfma_windows_seconds))
+  distinct_out <- integer(length(rfma_windows_seconds))
+  for (w in seq_along(rfma_windows_seconds)) {
+    distinct_in[w] <- length(ls(incoming_unique[[w]], all.names = TRUE))
+    distinct_out[w] <- length(ls(outgoing_unique[[w]], all.names = TRUE))
+  }
+
+  list(
+    dt = dt,
+    matched_by_window = matched_by_window,
+    distinct_incoming = distinct_in,
+    distinct_outgoing = distinct_out,
+    recipient_table = recipient_table,
+    reconciliation = reconciliation,
+    eligible_incoming_amount = eligible_incoming_amount,
+    unmatched_incoming = unmatched_incoming,
+    unmatched_outgoing = unmatched_outgoing,
+    cohort_cutoff = cohort_cutoff,
+    benchmark_elapsed = rfma_benchmark_result)
+})
+
+dt_rfma <- rfma_matching$dt
+matched_by_window <- rfma_matching$matched_by_window
+
+rfma_summary <- data.table(
+  time_window = rfma_window_labels,
+  window_seconds = rfma_windows_seconds,
+  eligible_incoming_amount_bdt = rfma_matching$eligible_incoming_amount,
+  matched_outgoing_amount_bdt = matched_by_window,
+  rapid_fund_movement_percentage =
+    if (rfma_matching$eligible_incoming_amount > 0)
+      pmin(matched_by_window / rfma_matching$eligible_incoming_amount * 100, 100)
+    else rep(0, length(matched_by_window)),
+  remaining_unmatched_percentage =
+    pmax(100 - matched_by_window / max(rfma_matching$eligible_incoming_amount, 1) * 100, 0),
+  distinct_incoming_transactions = rfma_matching$distinct_incoming,
+  distinct_outgoing_transactions = rfma_matching$distinct_outgoing)
+rfma_summary[, rapid_fund_movement_percentage :=
+              cummax(rapid_fund_movement_percentage)]
+rfma_summary[, remaining_unmatched_percentage :=
+              pmax(100 - rapid_fund_movement_percentage, 0)]
+
+excluded_cohort <- dt_rfma[direction == "Incoming" &
+                           as.numeric(date_time) > rfma_matching$cohort_cutoff]
+rfma_reconciliation <- rbind(
+  rfma_matching$reconciliation,
+  data.table(metric = "Excluded end-of-cohort incoming records",
+             amount_bdt = nrow(excluded_cohort)),
+  data.table(metric = "Excluded end-of-cohort incoming amount",
+             amount_bdt = sum(excluded_cohort$amount)))
+
+p20a <- if (nrow(rfma_summary) > 0) safe_plot({
+  ggplot(rfma_summary,
+         aes(factor(time_window, levels = rfma_window_labels),
+             rapid_fund_movement_percentage)) +
+    geom_col(fill = teal, width = 0.68) +
+    geom_line(aes(group = 1), colour = rust, linewidth = 1.1) +
+    geom_point(colour = rust, size = 3) +
+    geom_text(aes(label = paste0(sprintf("%.1f", rapid_fund_movement_percentage), "%")),
+              vjust = -0.7, size = 3.5, colour = navy) +
+    scale_y_continuous(labels = function(x) paste0(x, "%"),
+                       limits = c(0, 105),
+                       expand = expansion(mult = c(0, 0.02))) +
+    labs(title = title_for("cumulative rapid fund movement"),
+         subtitle = "Rolling elapsed-time windows; complete 60-minute incoming cohort",
+         x = NULL,
+         y = "Percentage of eligible incoming principal",
+         caption = "FIFO allocations are inferred, not confirmed fund tracing.") +
+    theme_minimal(base_size = 11) +
+    theme(legend.position = "none",
+          panel.grid.major.x = element_blank())
+}, "20A_rapid_movement_summary") else empty_plot(
+  "rapid fund movement", "No eligible incoming transactions.")
+show_step(p20a, rfma_summary,
+          "20A_rapid_movement_summary", width = 16, height = 9)
+
+rfma_recipients <- rfma_matching$recipient_table
+if (nrow(rfma_recipients)) {
+  rapid_total <- sum(rfma_recipients$rapid_transferred_amount_bdt)
+  rfma_recipients[, percentage_of_rapid_total :=
+                    rapid_transferred_amount_bdt / max(rapid_total, 1) * 100]
+  recipient_total_outgoing <- dt_rfma[
+    direction == "Outgoing",
+    .(recipient_total_bdt = sum(amount)),
+    by = .(recipient_account_number = counterparty_code)]
+  rfma_recipients <- merge(rfma_recipients, recipient_total_outgoing,
+                           by = "recipient_account_number", all.x = TRUE)
+  rfma_recipients[, percentage_of_recipient_outgoing :=
+                    rapid_transferred_amount_bdt /
+                    pmax(recipient_total_bdt, 1) * 100]
+  incoming_ids <- unique(dt_rfma[direction == "Incoming", counterparty_code])
+  outgoing_ids <- unique(dt_rfma[direction == "Outgoing", counterparty_code])
+  rfma_recipients[, two_way_activity :=
+                    recipient_account_number %in%
+                    intersect(incoming_ids, outgoing_ids)]
+  setorderv(rfma_recipients,
+            c("rapid_transferred_amount_bdt", "recipient_account_number"),
+            order = c(-1, 1))
+  rfma_recipients <- rfma_recipients[seq_len(min(.N, 20))]
+}
+
+p20d <- if (nrow(rfma_recipients)) safe_plot({
+  ggplot(rfma_recipients,
+         aes(reorder(recipient_account_number, rapid_transferred_amount_bdt),
+             rapid_transferred_amount_bdt, fill = two_way_activity)) +
+    geom_col(width = 0.68) +
+    geom_text(aes(label = paste0(formatC(rapid_transferred_amount_bdt,
+                                         format = "f", digits = 0,
+                                         big.mark = ","),
+                                 " BDT | ",
+                                 sprintf("%.1f%%", percentage_of_rapid_total))),
+              hjust = -0.05, size = 3) +
+    coord_flip() +
+    scale_fill_manual(values = c(`FALSE` = rust, `TRUE` = "#6840A1"),
+                      name = "Two-way") +
+    scale_y_continuous(labels = bdt_labels,
+                       expand = expansion(mult = c(0, 0.22))) +
+    labs(title = title_for("top 20 rapid fund recipients"),
+         subtitle = "FIFO allocations held 5 minutes or less",
+         x = NULL,
+         y = "Rapidly transferred principal (BDT)",
+         caption = "Purple recipients also appear as incoming counterparties.") +
+    theme_minimal(base_size = 11)
+}, "20D_rapid_recipients") else empty_plot(
+  "rapid fund recipients",
+  "No FIFO allocations met the 5-minute rapid-transfer window.")
+show_step(p20d, rfma_recipients,
+          "20D_top_20_rapid_recipients", width = 16, height = 10)
+
+if (isTRUE(save_outputs) && isTRUE(export_excel)) {
+  tryCatch({
+    rfma_summary_wb <- openxlsx::createWorkbook()
+    add_text_sheet(rfma_summary_wb, "Rapid Summary",
+                   export_frame(rfma_summary))
+    add_text_sheet(rfma_summary_wb, "Reconciliation",
+                   export_frame(rfma_reconciliation))
+    add_text_sheet(rfma_summary_wb, "Excluded Cohort",
+                   export_frame(excluded_cohort[
+                     , .(date_time, source_row, record_ref,
+                         counterparty_code, direction, amount)]))
+    openxlsx::saveWorkbook(rfma_summary_wb,
+      file.path(output_dir, "20A_RFMA_Summary.xlsx"), overwrite = TRUE)
+
+    rfma_recipient_wb <- openxlsx::createWorkbook()
+    add_text_sheet(rfma_recipient_wb, "Top 20 Recipients",
+                   export_frame(rfma_recipients))
+    openxlsx::saveWorkbook(rfma_recipient_wb,
+      file.path(output_dir, "20D_Rapid_Recipients.xlsx"), overwrite = TRUE)
+  }, error = function(e) {
+    message("RFMA Excel export failed: ", conditionMessage(e))
+  })
+}
+
+message("RFMA - 20A and 20D completed.")
+message("RFMA benchmark time: ",
+        sprintf("%.3f", rfma_matching$benchmark_elapsed), " seconds.")
 
 message("19F ready: ", nrow(burst_map_windows),
   " burst minutes at a threshold of ",
