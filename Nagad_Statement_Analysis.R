@@ -1008,92 +1008,51 @@ if (length(stale_case_objects)) {
 plots <- list()
 tables <- list()
 
-workbook_sheets <- readxl::excel_sheets(input_file)
-if (!nzchar(trimws(sheet_name))) {
-  previews <- setNames(lapply(workbook_sheets, function(nm) {
-    read_statement_preview(input_file, nm)
-  }), workbook_sheets)
-  header_rows <- vapply(previews, detect_header_row, integer(1))
-  supported_sheets <- names(header_rows)[!is.na(header_rows)]
-  if (length(supported_sheets) != 1) {
-    stop(paste0("Found ", length(supported_sheets),
-                " supported sheets. Set sheet_name in section 01. Candidates: ",
-                paste(supported_sheets, collapse = ", ")))
-  }
-  sheet_name <- supported_sheets[[1]]
-  preview <- previews[[sheet_name]]
-} else {
-  if (!sheet_name %in% workbook_sheets) stop("The selected sheet_name was not found.")
-  preview <- read_statement_preview(input_file, sheet_name)
+mfs_reader_candidates <- c(
+  Sys.getenv("MFS_READER_FILE", unset = ""),
+  file.path(getwd(), "MFS_Statement_Reader.R"),
+  file.path(dirname(normalizePath(input_file)), "MFS_Statement_Reader.R"),
+  "g:/R Program/Bkash Statement Analysis with R/MFS_Statement_Reader.R")
+mfs_reader_candidates <- unique(mfs_reader_candidates[nzchar(mfs_reader_candidates)])
+mfs_reader_file <- mfs_reader_candidates[file.exists(mfs_reader_candidates)][1]
+if (is.na(mfs_reader_file)) {
+  stop("MFS_Statement_Reader.R was not found. Set MFS_READER_FILE.")
 }
-header_row <- detect_header_row(preview)
-if (is.na(header_row)) {
-  stop("No supported twelve-column Nagad header found in the first 40 rows.")
+source(mfs_reader_file)
+
+mfs_statement <- mfs_read_statement(
+  input_file,
+  sheet = if (nzchar(trimws(sheet_name))) sheet_name else NULL,
+  case_tz = case_tz,
+  subject_wallet = subject_wallet)
+if (mfs_statement$format != "nagad") {
+  stop("The shared reader selected a ", mfs_statement$format,
+       " statement. This Nagad script requires a Nagad 12-column workbook.")
 }
-
-
-# Replacement: section 02, from `extra_field <- if ...` to just before section 03.
-extra_field <- "Separate commission rows"
-has_fee <- FALSE
-has_commission <- FALSE
-preamble_wallets <- wallets_in_preamble(preview, header_row)
-
-if (nzchar(trimws(subject_wallet))) {
-  nagad_subject <- normalise_party(subject_wallet)
-  if (length(nagad_subject) != 1L || !is_mobile(nagad_subject)) stop("Enter one valid subject_wallet.")
-  if (length(preamble_wallets) == 1L && nagad_subject != preamble_wallets[[1L]]) {
-    stop("subject_wallet differs from the Mobile Number in the Nagad header.")
-  }
-} else {
-  if (length(preamble_wallets) != 1L) {
-    stop("A unique Mobile Number was not found in the heading. Set subject_wallet in section 01.")
-  }
-  nagad_subject <- preamble_wallets[[1L]]
-}
-
-raw <- read_statement_records(input_file, sheet_name, header_row)
-names(raw) <- c("serial_no", "txn_date_raw", "txn_time_raw", "transaction_id",
-  "transaction_type", "txn_with_raw", "channel_raw", "reference_raw", "dr_cr_raw",
-  "amount_raw", "balance_raw", "status_raw")
-raw$source_row <- seq_len(nrow(raw)) + header_row
-row_is_candidate <- (
-  !is.na(raw$transaction_id) & nzchar(trimws(raw$transaction_id)) |
-    !is.na(raw$serial_no) & grepl("^[0-9]+(\\.0+)?$", raw$serial_no)
-) & header_key(ifelse(is.na(raw$transaction_id), "", raw$transaction_id)) != "txnid"
-non_transaction_rows <- raw[!row_is_candidate, ]
-ledger <- raw[row_is_candidate, ]
-if (!nrow(ledger)) stop("No candidate Nagad transaction rows found.")
-
-clock <- nagad_clock(ledger$txn_date_raw, ledger$txn_time_raw)
-ledger <- ledger |>
-  mutate(record_ref = sprintf("TX%05d", source_row - header_row),
-    date_raw = paste(txn_date_raw, txn_time_raw),
-    date_time = clock$date_time, time_known = clock$time_known,
-    date = as.Date(date_time, tz = case_tz),
-    dr_cr = toupper(stringr::str_squish(tidyr::replace_na(dr_cr_raw, ""))),
-    status_key = toupper(stringr::str_squish(tidyr::replace_na(status_raw, ""))),
-    txn_with_key = normalise_party(txn_with_raw),
-    # Derived endpoints for compatibility; original Txn With and Dr/Cr stay intact.
-    sender_raw = case_when(dr_cr == "CREDIT" ~ txn_with_raw,
-      dr_cr == "DEBIT" ~ nagad_subject, TRUE ~ NA_character_),
-    receiver_raw = case_when(dr_cr == "CREDIT" ~ nagad_subject,
-      dr_cr == "DEBIT" ~ txn_with_raw, TRUE ~ NA_character_),
-    endpoint_basis = "Derived from Nagad Dr/Cr and Txn With",
-    sender_key = normalise_party(sender_raw), receiver_key = normalise_party(receiver_raw),
-    amount_signed = parse_money(amount_raw), amount = abs(amount_signed),
-    balance = parse_money(balance_raw),
-    transaction_type = if_else(is.na(transaction_type) | trimws(transaction_type) == "",
-      "Unspecified", stringr::str_squish(transaction_type)))
-roles <- classify_entry_role(ledger$transaction_type)
-ledger$fee_raw <- ifelse(roles == "FEE/TAX", ledger$amount_raw, NA_character_)
-ledger$commission_raw <- ifelse(roles == "COMMISSION", ledger$amount_raw, NA_character_)
-ledger$fee <- parse_money(ledger$fee_raw)
-ledger$commission <- parse_money(ledger$commission_raw)
-if (isTRUE(include_negative_amounts)) stop("Keep include_negative_amounts = FALSE; review negative rows separately.")
+sheet_name <- mfs_statement$sheet
+header_row <- mfs_statement$header_row
+preview <- readxl::read_excel(
+  input_file, sheet = sheet_name, range = "A1:L40",
+  col_names = FALSE, col_types = "text", .name_repair = "unique")
+preamble_wallets <- mfs_preamble_wallets(preview, header_row)
+prepared <- mfs_prepare_nagad(
+  mfs_statement$raw, header_row, case_tz, subject_wallet, preamble_wallets,
+  include_negative_amounts)
+raw <- prepared$raw
+ledger <- prepared$ledger
+tx <- prepared$tx
+non_transaction_rows <- prepared$non_transaction_rows
+nagad_subject <- prepared$subject_wallet
 ledger$source_file <- basename(input_file)
 ledger$source_sheet <- sheet_name
-ledger <- nagad_eligibility(ledger)
-tx <- ledger |> filter(usable) |> arrange(date_time, source_row)
+ledger$txn_with_key <- normalise_party(ledger$txn_with_raw)
+ledger$endpoint_basis <- "Derived from Nagad Dr/Cr and Txn With"
+ledger$eligible_principal <- ledger$usable
+ledger$eligibility_reason <- ifelse(ledger$usable, "Eligible principal",
+                                    "Excluded by shared Nagad reader")
+extra_field <- "Separate commission rows"
+has_fee <- TRUE
+has_commission <- TRUE
 if (!nrow(tx)) message("No eligible approved Nagad principal rows; inspect review tables.")
 message("Nagad header detected at Excel row ", header_row, ". Run sections 03 and 04 next.")
 
